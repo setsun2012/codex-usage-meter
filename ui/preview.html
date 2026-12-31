@@ -272,6 +272,11 @@
 
           <div id="notice" class="notice-banner notice-info" role="status" hidden></div>
 
+          <button type="button" id="sleep-banner" class="sleep-banner" aria-live="polite" hidden>
+            <span class="sleep-dot" aria-hidden="true"></span>
+            <span class="sleep-text">已休眠 · 点击刷新或聚焦唤醒</span>
+          </button>
+
           <section id="empty-state" class="empty-card" aria-live="polite">
             <div class="empty-badge" aria-hidden="true">
               <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -447,7 +452,7 @@
               <span id="model-tag" class="meta-pill" hidden></span>
               <span id="provider-tag" class="meta-pill" hidden></span>
             </div>
-            <span id="version-tag" class="version-text">v0.4.1</span>
+            <span id="version-tag" class="version-text">v0.4.2</span>
           </footer>
         </main>
       </div>
@@ -472,7 +477,7 @@
           caption: "已完成的典型长任务：展示双口径速度、用时拆分、缓存命中与单列推理 token（1 个模型默认收起）",
           transport: "structuredContent",
           payload: {
-            version: "0.4.1",
+            version: "0.4.2",
             status: "ok",
             message: null,
             threadId: "thr_demo_sanitized_01",
@@ -535,7 +540,7 @@
           caption: "同一对话中切换过 2 个模型：自动展开「按模型明细」，支持手动收起，并同时展示 OpenAI 与 Anthropic 缓存口径差异",
           transport: "structuredContent",
           payload: {
-            version: "0.4.1",
+            version: "0.4.2",
             status: "ok",
             message: null,
             threadId: "thr_demo_sanitized_multi",
@@ -612,7 +617,7 @@
           caption: "正在进行的轮次：显示绿色实时状态，并验证 content[0].text JSON 回退解析路径",
           transport: "contentTextFallback",
           payload: {
-            version: "0.4.1",
+            version: "0.4.2",
             status: "ok",
             message: null,
             threadId: "thr_demo_sanitized_02",
@@ -675,7 +680,7 @@
           caption: "防爆表拦截：速度严格显示 —，并给出中文原因（too_short / below_ttft）与轻量警告条",
           transport: "structuredContent",
           payload: {
-            version: "0.4.1",
+            version: "0.4.2",
             status: "ok",
             message: null,
             threadId: "thr_demo_sanitized_03",
@@ -740,7 +745,7 @@
           caption: "覆盖另外两种拦截原因：missing_timing 与 no_output（同时验证 models 为空时隐藏按模型明细）",
           transport: "structuredContent",
           payload: {
-            version: "0.4.1",
+            version: "0.4.2",
             status: "ok",
             message: null,
             threadId: "thr_demo_sanitized_04",
@@ -790,7 +795,7 @@
           caption: "Anthropic 风格供应商样本：当 cacheWriteInputTokens > 0 时，本轮、累计与模型明细均显式展示「缓存写入」行",
           transport: "structuredContent",
           payload: {
-            version: "0.4.1",
+            version: "0.4.2",
             status: "ok",
             message: null,
             threadId: "thr_demo_sanitized_05",
@@ -850,12 +855,81 @@
           },
         },
         {
+          id: "idle_sleep",
+          label: "休眠模式（空闲）",
+          caption: "空闲超过 60 秒且无进行中轮次：自动降频并展示轻量休眠条，点击休眠条可模拟即时唤醒",
+          transport: "structuredContent",
+          sleeping: true,
+          payload: {
+            version: "0.4.2",
+            status: "ok",
+            message: null,
+            threadId: "thr_demo_sanitized_sleep",
+            model: "gpt-5.4",
+            provider: "openai",
+            turn: {
+              id: "turn_demo_sleep",
+              inProgress: false,
+              durationMs: 92400,
+              activeDurationMs: 74200,
+              nonModelDurationMs: 18200,
+              ttftMs: 2450,
+              overallTps: 27.1,
+              overallTpsReason: "ok",
+              activeTps: 33.7,
+              activeTpsReason: "ok",
+              inputTokens: 428000,
+              cachedInputTokens: 356000,
+              cacheWriteInputTokens: 0,
+              outputTokens: 2500,
+              reasoningOutputTokens: 640,
+              totalTokens: 430500,
+              cacheHitRate: 0.8318,
+              cacheRateNote: "本轮按 token 加权",
+              providerStyle: "openai_inclusive",
+            },
+            session: {
+              inputTokens: 1680000,
+              cachedInputTokens: 1384000,
+              cacheWriteInputTokens: 0,
+              outputTokens: 12400,
+              reasoningOutputTokens: 3120,
+              totalTokens: 1692400,
+              cacheHitRate: 0.8238,
+              cacheRateNote: "累计含每步重复发送的上下文",
+              providerStyle: "openai_inclusive",
+            },
+            models: [
+              {
+                model: "gpt-5.4",
+                provider: "openai",
+                requests: 16,
+                inputTokens: 1680000,
+                cachedInputTokens: 1384000,
+                cacheWriteInputTokens: 0,
+                outputTokens: 12400,
+                reasoningOutputTokens: 3120,
+                totalTokens: 1692400,
+                cacheHitRate: 0.8238,
+                providerStyle: "openai_inclusive",
+                isCurrent: true,
+              },
+            ],
+            warnings: [],
+            activity: {
+              fileMtimeMs: 1767175250000,
+              fileSize: 284120,
+              lastEventAtMs: 1767175250000,
+            },
+          },
+        },
+        {
           id: "empty_no_thread",
           label: "空状态：未关联对话",
           caption: "status = no_thread 时的中文引导界面",
           transport: "structuredContent",
           payload: {
-            version: "0.4.1",
+            version: "0.4.2",
             status: "no_thread",
             message: null,
             threadId: null,
@@ -873,7 +947,7 @@
           caption: "status = not_found 时的友好提示",
           transport: "structuredContent",
           payload: {
-            version: "0.4.1",
+            version: "0.4.2",
             status: "not_found",
             message: "尚未在本地记录中找到该对话，发送一条消息后会自动同步。",
             threadId: "thr_demo_new",
@@ -891,7 +965,7 @@
           caption: "status = empty 时的友好提示",
           transport: "structuredContent",
           payload: {
-            version: "0.4.1",
+            version: "0.4.2",
             status: "empty",
             message: null,
             threadId: "thr_demo_empty",
@@ -909,7 +983,7 @@
           caption: "status = error 时的友好中文提示与警告",
           transport: "structuredContent",
           payload: {
-            version: "0.4.1",
+            version: "0.4.2",
             status: "error",
             message: "本地会话数据库暂时繁忙，系统会在 2 秒后自动重试。",
             threadId: "thr_demo_err",
@@ -956,6 +1030,7 @@
           : { structuredContent: scenario.payload };
 
         window.__codexUsagePanel.render(result);
+        window.__codexUsagePanel.setSleepState(Boolean(scenario.sleeping));
         checkOverflow();
       }
 

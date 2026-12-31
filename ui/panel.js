@@ -1,7 +1,9 @@
 (() => {
   const RAW_PANEL_VERSION = "__PANEL_VERSION__";
-  const PANEL_VERSION = /^__.*__$/.test(RAW_PANEL_VERSION) ? "0.4.1" : RAW_PANEL_VERSION;
+  const PANEL_VERSION = /^__.*__$/.test(RAW_PANEL_VERSION) ? "0.4.2" : RAW_PANEL_VERSION;
   const POLL_INTERVAL_MS = 2000;
+  const IDLE_SLEEP_THRESHOLD_MS = 60000;
+  const SLEEP_PROBE_INTERVAL_MS = 30000;
   const REQUEST_TIMEOUT_MS = 10000;
 
   const TPS_REASON_TEXT = {
@@ -54,6 +56,7 @@
   let modelsAutoExpanded = false;
   let expectedProgrammaticModelsOpen = null;
   let lastModelsSignature = "";
+  let sleepState = createIdleSleepState(Date.now());
 
   const el = id => document.getElementById(id);
 
@@ -142,6 +145,153 @@
     if (status === "not_found") return "not_found";
     if (status === "empty" || status === "waiting") return "empty";
     return "error";
+  }
+
+  function computeActivitySignature(payload) {
+    if (!payload || typeof payload !== "object") return "invalid";
+    const status = normalizeStatus(payload.status);
+    const turn = payload.turn && typeof payload.turn === "object" ? payload.turn : null;
+    const session = payload.session && typeof payload.session === "object" ? payload.session : null;
+    const activity = payload.activity && typeof payload.activity === "object" ? payload.activity : null;
+    const models = Array.isArray(payload.models) ? payload.models : [];
+    const warnings = Array.isArray(payload.warnings) ? payload.warnings : [];
+
+    return JSON.stringify([
+      status,
+      typeof payload.threadId === "string" ? payload.threadId : null,
+      typeof payload.model === "string" ? payload.model : null,
+      typeof payload.provider === "string" ? payload.provider : null,
+      isFiniteNumber(activity?.fileMtimeMs) ? activity.fileMtimeMs : null,
+      isFiniteNumber(activity?.fileSize) ? activity.fileSize : null,
+      isFiniteNumber(activity?.lastEventAtMs) ? activity.lastEventAtMs : null,
+      typeof turn?.id === "string" ? turn.id : null,
+      Boolean(turn?.inProgress),
+      isFiniteNumber(turn?.durationMs) ? turn.durationMs : null,
+      isFiniteNumber(turn?.outputTokens) ? turn.outputTokens : null,
+      isFiniteNumber(turn?.inputTokens) ? turn.inputTokens : null,
+      isFiniteNumber(turn?.reasoningOutputTokens) ? turn.reasoningOutputTokens : null,
+      isFiniteNumber(session?.totalTokens) ? session.totalTokens : null,
+      isFiniteNumber(session?.outputTokens) ? session.outputTokens : null,
+      isFiniteNumber(session?.inputTokens) ? session.inputTokens : null,
+      models.length,
+      warnings.length,
+    ]);
+  }
+
+  function createIdleSleepState(nowMs = 0) {
+    return {
+      sleeping: false,
+      lastSignature: null,
+      lastThreadId: null,
+      lastActivityAtMs: isFiniteNumber(nowMs) ? nowMs : 0,
+    };
+  }
+
+  function evaluateSleepTransition(
+    state,
+    payload,
+    nowMs,
+    {
+      idleThresholdMs = IDLE_SLEEP_THRESHOLD_MS,
+      activePollIntervalMs = POLL_INTERVAL_MS,
+      sleepProbeIntervalMs = SLEEP_PROBE_INTERVAL_MS,
+    } = {},
+  ) {
+    const current = state || createIdleSleepState(nowMs);
+    const now = isFiniteNumber(nowMs) ? nowMs : current.lastActivityAtMs;
+    const inProgress = Boolean(payload?.turn?.inProgress);
+    const threadId = typeof payload?.threadId === "string" ? payload.threadId : null;
+    const signature = computeActivitySignature(payload);
+
+    if (current.lastSignature === null) {
+      const wokeUp = current.sleeping && inProgress;
+      const sleeping = wokeUp ? false : current.sleeping;
+      return {
+        nextState: {
+          sleeping,
+          lastSignature: signature,
+          lastThreadId: threadId,
+          lastActivityAtMs: now,
+        },
+        hasActivity: inProgress,
+        wokeUp,
+        enteredSleep: false,
+        nextPollDelayMs: sleeping ? sleepProbeIntervalMs : activePollIntervalMs,
+      };
+    }
+
+    const threadChanged = threadId !== current.lastThreadId;
+    const signatureChanged = signature !== current.lastSignature;
+    const hasActivity = inProgress || threadChanged || signatureChanged;
+
+    if (hasActivity) {
+      return {
+        nextState: {
+          sleeping: false,
+          lastSignature: signature,
+          lastThreadId: threadId,
+          lastActivityAtMs: now,
+        },
+        hasActivity: true,
+        wokeUp: current.sleeping,
+        enteredSleep: false,
+        nextPollDelayMs: activePollIntervalMs,
+      };
+    }
+
+    const idleMs = Math.max(0, now - current.lastActivityAtMs);
+    const shouldSleep = current.sleeping || idleMs >= idleThresholdMs;
+    return {
+      nextState: {
+        sleeping: shouldSleep,
+        lastSignature: signature,
+        lastThreadId: threadId,
+        lastActivityAtMs: current.lastActivityAtMs,
+      },
+      hasActivity: false,
+      wokeUp: false,
+      enteredSleep: !current.sleeping && shouldSleep,
+      nextPollDelayMs: shouldSleep ? sleepProbeIntervalMs : activePollIntervalMs,
+    };
+  }
+
+  function evaluateSleepErrorTransition(
+    state,
+    nowMs,
+    {
+      idleThresholdMs = IDLE_SLEEP_THRESHOLD_MS,
+      activePollIntervalMs = POLL_INTERVAL_MS,
+      sleepProbeIntervalMs = SLEEP_PROBE_INTERVAL_MS,
+    } = {},
+  ) {
+    const current = state || createIdleSleepState(nowMs);
+    const now = isFiniteNumber(nowMs) ? nowMs : current.lastActivityAtMs;
+    const idleMs = Math.max(0, now - current.lastActivityAtMs);
+    const shouldSleep = current.sleeping || idleMs >= idleThresholdMs;
+    return {
+      nextState: {
+        ...current,
+        sleeping: shouldSleep,
+      },
+      enteredSleep: !current.sleeping && shouldSleep,
+      nextPollDelayMs: shouldSleep ? sleepProbeIntervalMs : activePollIntervalMs,
+    };
+  }
+
+  function wakeFromSleep(state, nowMs) {
+    const current = state || createIdleSleepState(nowMs);
+    const now = isFiniteNumber(nowMs) ? nowMs : current.lastActivityAtMs;
+    return {
+      ...current,
+      sleeping: false,
+      lastActivityAtMs: now,
+    };
+  }
+
+  function renderSleepBanner(sleeping) {
+    const banner = el("sleep-banner");
+    if (!banner) return;
+    banner.hidden = !sleeping;
   }
 
   function renderWarnings(warnings) {
@@ -653,7 +803,7 @@
       renderNotice("");
       renderFooter(null);
       renderEmptyState("error", "收到的数据格式异常，稍后自动重试。");
-      return;
+      return null;
     }
 
     renderFooter(payload);
@@ -665,7 +815,7 @@
       resetModelsSection({ preserveUserState: status === "error" });
       renderNotice("");
       renderEmptyState(status, payload.message);
-      return;
+      return payload;
     }
 
     hasRenderedOk = true;
@@ -679,6 +829,7 @@
     renderTurn(payload.turn, payload.session?.providerStyle ?? null);
     renderSession(payload.session);
     renderModels(payload.models, payload.threadId);
+    return payload;
   }
 
   function applyHostContext(context) {
@@ -713,18 +864,36 @@
     });
   }
 
-  function scheduleRefresh(delay = POLL_INTERVAL_MS) {
+  function scheduleRefresh(delay = sleepState.sleeping ? SLEEP_PROBE_INTERVAL_MS : POLL_INTERVAL_MS) {
     clearTimeout(timer);
     if (active && initialized && !document.hidden && !refreshing) {
       timer = setTimeout(refresh, delay);
     }
   }
 
+  function wakeAndRefresh({ onlyIfSleeping = false } = {}) {
+    if (!active || !initialized) return;
+    if (onlyIfSleeping && !sleepState.sleeping) return;
+    sleepState = wakeFromSleep(sleepState, Date.now());
+    renderSleepBanner(false);
+    if (!document.hidden) {
+      scheduleRefresh(0);
+    }
+  }
+
   async function refresh() {
     refreshing = true;
+    clearTimeout(timer);
+    let nextDelay = sleepState.sleeping ? SLEEP_PROBE_INTERVAL_MS : POLL_INTERVAL_MS;
     try {
       const result = await request("tools/call", { name: "conversation_usage", arguments: {} });
-      if (active) render(result);
+      if (active) {
+        const payload = render(result);
+        const transition = evaluateSleepTransition(sleepState, payload, Date.now());
+        sleepState = transition.nextState;
+        renderSleepBanner(sleepState.sleeping);
+        nextDelay = transition.nextPollDelayMs;
+      }
     } catch {
       if (active) {
         if (hasRenderedOk) {
@@ -732,10 +901,14 @@
         } else {
           renderEmptyState("error", "刷新失败，稍后自动重试。");
         }
+        const transition = evaluateSleepErrorTransition(sleepState, Date.now());
+        sleepState = transition.nextState;
+        renderSleepBanner(sleepState.sleeping);
+        nextDelay = transition.nextPollDelayMs;
       }
     } finally {
       refreshing = false;
-      scheduleRefresh();
+      scheduleRefresh(nextDelay);
     }
   }
 
@@ -754,11 +927,41 @@
     });
   }
 
+  const sleepBannerEl = el("sleep-banner");
+  if (sleepBannerEl) {
+    sleepBannerEl.addEventListener("click", () => {
+      if (window.__CODEX_USAGE_PREVIEW__ === true) {
+        sleepState = wakeFromSleep(sleepState, Date.now());
+        renderSleepBanner(false);
+        return;
+      }
+      wakeAndRefresh();
+    });
+  }
+
   window.__codexUsagePanel = {
     version: PANEL_VERSION,
     render,
     applyHostContext,
     extractPayload,
+    setSleepState(isSleeping) {
+      sleepState = {
+        ...sleepState,
+        sleeping: Boolean(isSleeping),
+        lastActivityAtMs: Date.now(),
+      };
+      renderSleepBanner(sleepState.sleeping);
+    },
+    sleepPolicy: {
+      POLL_INTERVAL_MS,
+      IDLE_SLEEP_THRESHOLD_MS,
+      SLEEP_PROBE_INTERVAL_MS,
+      computeActivitySignature,
+      createIdleSleepState,
+      evaluateSleepTransition,
+      evaluateSleepErrorTransition,
+      wakeFromSleep,
+    },
   };
 
   if (window.__CODEX_USAGE_PREVIEW__ === true) {
@@ -786,7 +989,13 @@
     }
 
     if (message.method === "ui/notifications/tool-result" && active) {
-      render(message.params);
+      const payload = render(message.params);
+      const transition = evaluateSleepTransition(sleepState, payload, Date.now());
+      sleepState = transition.nextState;
+      renderSleepBanner(sleepState.sleeping);
+      if (transition.wokeUp && !refreshing && !document.hidden) {
+        scheduleRefresh(transition.nextPollDelayMs);
+      }
     }
     if (message.method === "ui/notifications/host-context-changed") {
       applyHostContext(message.params);
@@ -799,8 +1008,15 @@
   });
 
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) scheduleRefresh(0);
-    else clearTimeout(timer);
+    if (document.hidden) {
+      clearTimeout(timer);
+    } else {
+      wakeAndRefresh();
+    }
+  });
+
+  window.addEventListener("focus", () => {
+    wakeAndRefresh({ onlyIfSleeping: true });
   });
 
   async function initialize() {
@@ -814,6 +1030,7 @@
       applyHostContext(response?.hostContext);
       post({ method: "ui/notifications/initialized" });
       initialized = true;
+      sleepState = createIdleSleepState(Date.now());
       scheduleRefresh(0);
     } catch {
       renderEmptyState("error", "无法连接面板宿主，请关闭后重新打开。");

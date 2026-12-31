@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { access, cp, mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { access, cp, mkdtemp, mkdir, readdir, readFile, rename, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { PassThrough } from "node:stream";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import vm from "node:vm";
 
 import {
   ConversationMetrics,
+  METRICS_VERSION,
   computeCacheMetrics,
   computeTps,
   mergeIntervalDuration,
@@ -16,13 +19,17 @@ import {
 import {
   clearSessionCache,
   conversationUsage,
+  findStateDatabases,
+  getStateCacheStats,
   readRolloutFile,
 } from "../server/usage/sessions.mjs";
 import {
   RESOURCE_URI,
+  SERVER_VERSION,
   TOOL_NAME,
   createMcpHandler,
   loadPanelHtml,
+  startStdioServer,
 } from "../server/index.mjs";
 
 const REPO_ROOT = fileURLToPath(new URL("../", import.meta.url));
@@ -73,7 +80,7 @@ test("fixture replay matches verified dual-metric numbers and cache rates", asyn
 
   // Full streaming replay via readRolloutFile
   const result = await readRolloutFile(FIXTURE_PATH, { threadId: SAMPLE_THREAD_ID });
-  assert.equal(result.version, "0.4.1");
+  assert.equal(result.version, "0.4.2");
   assert.equal(result.status, "ok");
   assert.equal(result.threadId, SAMPLE_THREAD_ID);
   assert.equal(result.model, "gpt-5.4");
@@ -287,7 +294,7 @@ test("multi-model session splits per-model usage, respects thread_id filter, and
   }, SAMPLE_THREAD_ID);
 
   const snap = metrics.snapshot({ threadId: SAMPLE_THREAD_ID });
-  assert.equal(snap.version, "0.4.1");
+  assert.equal(snap.version, "0.4.2");
   assert.equal(snap.status, "ok");
   assert.equal(snap.provider, "custom-relay");
   assert.equal(snap.model, "claude-sonnet-4");
@@ -1072,7 +1079,7 @@ test("MCP stdio child process handles initialize, resources/read, and tools/call
       .split(/\r?\n/)
       .map(line => JSON.parse(line));
     assert.equal(responses.length, 3);
-    assert.equal(responses[0].result.serverInfo.version, "0.4.1");
+    assert.equal(responses[0].result.serverInfo.version, "0.4.2");
     assert.equal(responses[1].result.contents[0].uri, RESOURCE_URI);
     assert.equal(responses[2].result.structuredContent.status, "ok");
     assert.equal(responses[2].result.structuredContent.turn.overallTps, 20.5);
@@ -1098,7 +1105,7 @@ test("MCP server registers conversation_usage, UI resource, and returns structur
   const initRes = await handle({ id: 1, method: "initialize", params: { protocolVersion: "2025-11-25" } });
   assert.equal(initRes.result.serverInfo.name, "codex-usage-panel");
   assert.equal(initRes.result.serverInfo.title, "模型用量");
-  assert.equal(initRes.result.serverInfo.version, "0.4.1");
+  assert.equal(initRes.result.serverInfo.version, "0.4.2");
 
   const toolsRes = await handle({ id: 2, method: "tools/list", params: {} });
   assert.equal(toolsRes.result.tools.length, 1);
@@ -1168,8 +1175,8 @@ test("resources/read replaces panel.css, panel.js, and __PANEL_VERSION__ placeho
 
     const uiUrl = pathToFileURL(`${tempUi}${sep}`);
     const handle = createMcpHandler({
-      version: "0.4.1",
-      getHtml: () => loadPanelHtml("0.4.1", uiUrl),
+      version: "0.4.2",
+      getHtml: () => loadPanelHtml("0.4.2", uiUrl),
     });
 
     const readRes = await handle({ id: 1, method: "resources/read", params: { uri: RESOURCE_URI } });
@@ -1178,11 +1185,11 @@ test("resources/read replaces panel.css, panel.js, and __PANEL_VERSION__ placeho
     assert.equal(html.includes("/* panel.js */"), false);
     assert.equal(html.includes("__PANEL_VERSION__"), false);
     assert.ok(html.includes(".meter-card { font-weight: 600; }"));
-    assert.ok(html.includes('const PANEL_VERSION = "0.4.1";'));
+    assert.ok(html.includes('const PANEL_VERSION = "0.4.2";'));
 
     // Verify replacement callback safely handles $-patterns in version string
-    const specialHtml = await loadPanelHtml("0.4.1-$&", uiUrl);
-    assert.ok(specialHtml.includes('const PANEL_VERSION = "0.4.1-$&";'));
+    const specialHtml = await loadPanelHtml("0.4.2-$&", uiUrl);
+    assert.ok(specialHtml.includes('const PANEL_VERSION = "0.4.2-$&";'));
     assert.equal(specialHtml.includes("__PANEL_VERSION__"), false);
 
     // Verify cachedHtmlPromise is cleared on failure so subsequent reads can retry
@@ -1191,7 +1198,7 @@ test("resources/read replaces panel.css, panel.js, and __PANEL_VERSION__ placeho
       getHtml: async () => {
         attempts += 1;
         if (attempts === 1) throw new Error("transient read failure");
-        return loadPanelHtml("0.4.1", uiUrl);
+        return loadPanelHtml("0.4.2", uiUrl);
       },
     });
     await assert.rejects(
@@ -1200,7 +1207,7 @@ test("resources/read replaces panel.css, panel.js, and __PANEL_VERSION__ placeho
     );
     const retryRes = await retryHandle({ id: 3, method: "resources/read", params: { uri: RESOURCE_URI } });
     assert.equal(attempts, 2);
-    assert.ok(retryRes.result.contents[0].text.includes('const PANEL_VERSION = "0.4.1";'));
+    assert.ok(retryRes.result.contents[0].text.includes('const PANEL_VERSION = "0.4.2";'));
   } finally {
     await rm(tempUi, { recursive: true, force: true });
   }
@@ -1635,4 +1642,936 @@ test("UI contract: ui/panel.js uses anthropic_additive, handles unknown style, a
     true,
     'ui/panel.js must preserve modelsUserToggled across transient status === "error"',
   );
+});
+
+test("v0.4.2 #4: token_usage_record with new turn_id switches currentTurnId without task_started and triggers history fallback", async () => {
+  // Unit level: Turn 1 completes, Turn 2 arrives with turn_context + token_usage_record but NO task_started
+  const metrics = new ConversationMetrics();
+  metrics.append({
+    timestamp: "2025-12-31T10:00:00.000Z",
+    type: "session_meta",
+    payload: { id: SAMPLE_THREAD_ID, model_provider: "openai" },
+  }, SAMPLE_THREAD_ID);
+  metrics.append({
+    timestamp: "2025-12-31T10:00:01.000Z",
+    type: "event_msg",
+    payload: { type: "task_started", turn_id: "turn-1", started_at: 1767175201 },
+  }, SAMPLE_THREAD_ID);
+  metrics.append({
+    timestamp: "2025-12-31T10:00:10.000Z",
+    type: "token_usage_record",
+    payload: {
+      thread_id: SAMPLE_THREAD_ID,
+      turn_id: "turn-1",
+      model: "gpt-5.4",
+      usage: { input_tokens: 4000, cached_input_tokens: 3000, output_tokens: 500, total_tokens: 4500 },
+      turn_token_usage: { input_tokens: 4000, cached_input_tokens: 3000, output_tokens: 500, total_tokens: 4500 },
+      thread_token_usage: { input_tokens: 4000, cached_input_tokens: 3000, output_tokens: 500, total_tokens: 4500 },
+    },
+  }, SAMPLE_THREAD_ID);
+  metrics.append({
+    timestamp: "2025-12-31T10:00:11.000Z",
+    type: "event_msg",
+    payload: { type: "task_complete", turn_id: "turn-1", duration_ms: 10000, time_to_first_token_ms: 800 },
+  }, SAMPLE_THREAD_ID);
+
+  assert.equal(metrics.currentTurnId, "turn-1");
+  assert.equal(metrics.hasTimingForCurrentTurn(), true);
+
+  // Turn 2 has turn_context and token_usage_record, NO task_started
+  metrics.append({
+    timestamp: "2025-12-31T10:01:00.000Z",
+    type: "turn_context",
+    payload: { turn_id: "turn-2", model: "gpt-5.4" },
+  }, SAMPLE_THREAD_ID);
+  metrics.append({
+    timestamp: "2025-12-31T10:01:15.000Z",
+    type: "token_usage_record",
+    payload: {
+      thread_id: SAMPLE_THREAD_ID,
+      turn_id: "turn-2",
+      model: "gpt-5.4",
+      usage: { input_tokens: 6000, cached_input_tokens: 4800, output_tokens: 800, total_tokens: 6800 },
+      turn_token_usage: { input_tokens: 6000, cached_input_tokens: 4800, output_tokens: 800, total_tokens: 6800 },
+      thread_token_usage: { input_tokens: 10000, cached_input_tokens: 7800, output_tokens: 1300, total_tokens: 11300 },
+    },
+  }, SAMPLE_THREAD_ID);
+
+  assert.equal(metrics.currentTurnId, "turn-2");
+  assert.equal(metrics.hasTimingForCurrentTurn(), false);
+
+  const snapBeforeFallback = metrics.snapshot({ threadId: SAMPLE_THREAD_ID });
+  assert.equal(snapBeforeFallback.turn.id, "turn-2");
+  assert.equal(snapBeforeFallback.turn.outputTokens, 800);
+  assert.equal(snapBeforeFallback.turn.durationMs, null);
+  assert.equal(snapBeforeFallback.turn.overallTps, null);
+  assert.equal(snapBeforeFallback.turn.overallTpsReason, "missing_timing");
+
+  // Late record for already-completed turn-1 must NOT regress currentTurnId back to turn-1
+  metrics.append({
+    timestamp: "2025-12-31T10:01:16.000Z",
+    type: "token_usage_record",
+    payload: {
+      thread_id: SAMPLE_THREAD_ID,
+      turn_id: "turn-1",
+      model: "gpt-5.4",
+      usage: { input_tokens: 100, cached_input_tokens: 0, output_tokens: 10, total_tokens: 110 },
+    },
+  }, SAMPLE_THREAD_ID);
+  assert.equal(metrics.currentTurnId, "turn-2");
+
+  // End-to-end with sessions.mjs + thread_history_1.sqlite fallback for turn-2
+  clearSessionCache();
+  const tempHome = await mkdtemp(join(tmpdir(), "codex-usage-meter-turn-switch-"));
+  try {
+    const sessionsDir = join(tempHome, "sessions", "2025", "12", "31");
+    await mkdir(sessionsDir, { recursive: true });
+    const threadId = "00000000-0000-4000-8000-000000000042";
+    const rolloutRel = join("sessions", "2025", "12", "31", "rollout-turn-switch.jsonl");
+    await writeFile(
+      join(tempHome, rolloutRel),
+      [
+        JSON.stringify({
+          timestamp: "2025-12-31T10:00:00.000Z",
+          type: "session_meta",
+          payload: { id: threadId, model_provider: "openai" },
+        }),
+        JSON.stringify({
+          timestamp: "2025-12-31T10:00:01.000Z",
+          type: "event_msg",
+          payload: { type: "task_started", turn_id: "turn-1", started_at: 1767175201 },
+        }),
+        JSON.stringify({
+          timestamp: "2025-12-31T10:00:10.000Z",
+          type: "token_usage_record",
+          payload: {
+            thread_id: threadId,
+            turn_id: "turn-1",
+            model: "gpt-5.4",
+            turn_token_usage: { input_tokens: 4000, cached_input_tokens: 3000, output_tokens: 500, total_tokens: 4500 },
+            thread_token_usage: { input_tokens: 4000, cached_input_tokens: 3000, output_tokens: 500, total_tokens: 4500 },
+          },
+        }),
+        JSON.stringify({
+          timestamp: "2025-12-31T10:00:11.000Z",
+          type: "event_msg",
+          payload: { type: "task_complete", turn_id: "turn-1", duration_ms: 10000 },
+        }),
+        // Turn 2 missing task_started and task_complete in rollout
+        JSON.stringify({
+          timestamp: "2025-12-31T10:01:15.000Z",
+          type: "token_usage_record",
+          payload: {
+            thread_id: threadId,
+            turn_id: "turn-2",
+            model: "gpt-5.4",
+            turn_token_usage: { input_tokens: 6000, cached_input_tokens: 4800, output_tokens: 800, total_tokens: 6800 },
+            thread_token_usage: { input_tokens: 10000, cached_input_tokens: 7800, output_tokens: 1300, total_tokens: 11300 },
+          },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const stateDb = new DatabaseSync(join(tempHome, "state_5.sqlite"));
+    stateDb.exec(`
+      CREATE TABLE threads (
+        id TEXT PRIMARY KEY,
+        rollout_path TEXT NOT NULL,
+        model TEXT,
+        model_provider TEXT
+      );
+    `);
+    stateDb
+      .prepare("INSERT INTO threads (id, rollout_path, model, model_provider) VALUES (?, ?, ?, ?)")
+      .run(threadId, rolloutRel, "gpt-5.4", "openai");
+    stateDb.close();
+
+    const historyDb = new DatabaseSync(join(tempHome, "thread_history_1.sqlite"));
+    historyDb.exec(`
+      CREATE TABLE thread_turns (
+        thread_id TEXT NOT NULL,
+        turn_id TEXT NOT NULL,
+        rollout_ordinal INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        started_at INTEGER,
+        completed_at INTEGER,
+        duration_ms INTEGER
+      );
+      CREATE TABLE thread_items (
+        thread_id TEXT NOT NULL,
+        turn_id TEXT NOT NULL,
+        item_id TEXT NOT NULL,
+        item_type TEXT NOT NULL,
+        started_at_ms INTEGER,
+        completed_at_ms INTEGER
+      );
+    `);
+    historyDb
+      .prepare("INSERT INTO thread_turns VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(threadId, "turn-1", 1, "completed", 1767175201, 1767175211, 10000);
+    historyDb
+      .prepare("INSERT INTO thread_turns VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(threadId, "turn-2", 2, "completed", 1767175260, 1767175280, 20000);
+    historyDb.close();
+
+    const usage = await conversationUsage(threadId, { codexHome: tempHome });
+    assert.equal(usage.status, "ok");
+    assert.equal(usage.turn.id, "turn-2");
+    assert.equal(usage.turn.outputTokens, 800);
+    assert.equal(usage.turn.durationMs, 20000);
+    assert.equal(usage.turn.overallTps, 40);
+    assert.ok(usage.warnings.some(w => w.includes("thread_history_1.sqlite")));
+  } finally {
+    await rm(tempHome, { recursive: true, force: true });
+  }
+});
+
+test("v0.4.2 #2: state_*.sqlite dynamic numeric version scanning selects highest version and degrades safely", async () => {
+  clearSessionCache();
+  const tempHome = await mkdtemp(join(tmpdir(), "codex-usage-meter-state-scan-"));
+  try {
+    // Empty directory -> no matches, safe not_found
+    const emptyScan = await findStateDatabases(tempHome);
+    assert.deepEqual(emptyScan, []);
+    const emptyUsage = await conversationUsage(SAMPLE_THREAD_ID, { codexHome: tempHome });
+    assert.equal(emptyUsage.status, "not_found");
+
+    const sessionsDir = join(tempHome, "sessions", "2025", "12", "31");
+    await mkdir(sessionsDir, { recursive: true });
+    const rollout5Rel = join("sessions", "2025", "12", "31", "rollout-v5.jsonl");
+    const rollout10Rel = join("sessions", "2025", "12", "31", "rollout-v10.jsonl");
+    await cp(FIXTURE_PATH, join(tempHome, rollout5Rel));
+    await writeFile(
+      join(tempHome, rollout10Rel),
+      [
+        JSON.stringify({
+          timestamp: "2025-12-31T12:00:00.000Z",
+          type: "session_meta",
+          payload: { id: SAMPLE_THREAD_ID, model_provider: "openai" },
+        }),
+        JSON.stringify({
+          timestamp: "2025-12-31T12:00:01.000Z",
+          type: "event_msg",
+          payload: { type: "task_started", turn_id: "turn-v10", started_at: 1767182401 },
+        }),
+        JSON.stringify({
+          timestamp: "2025-12-31T12:00:11.000Z",
+          type: "token_usage_record",
+          payload: {
+            thread_id: SAMPLE_THREAD_ID,
+            turn_id: "turn-v10",
+            model: "gpt-5.4-v10",
+            turn_token_usage: { input_tokens: 5000, cached_input_tokens: 4000, output_tokens: 500, total_tokens: 5500 },
+            thread_token_usage: { input_tokens: 5000, cached_input_tokens: 4000, output_tokens: 500, total_tokens: 5500 },
+          },
+        }),
+        JSON.stringify({
+          timestamp: "2025-12-31T12:00:11.000Z",
+          type: "event_msg",
+          payload: { type: "task_complete", turn_id: "turn-v10", duration_ms: 10000 },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const createDb = (fileName, rolloutRel, model) => {
+      const db = new DatabaseSync(join(tempHome, fileName));
+      db.exec(`
+        CREATE TABLE threads (
+          id TEXT PRIMARY KEY,
+          rollout_path TEXT NOT NULL,
+          model TEXT,
+          model_provider TEXT
+        );
+      `);
+      db.prepare("INSERT INTO threads (id, rollout_path, model, model_provider) VALUES (?, ?, ?, ?)")
+        .run(SAMPLE_THREAD_ID, rolloutRel, model, "openai");
+      db.close();
+    };
+
+    createDb("state_2.sqlite", rollout5Rel, "gpt-5.4-v2");
+    createDb("state_5.sqlite", rollout5Rel, "gpt-5.4-v5");
+    createDb("state_6.sqlite", rollout5Rel, "gpt-5.4-v6");
+    createDb("state_10.sqlite", rollout10Rel, "gpt-5.4-v10");
+
+    // Non-matching decoys and a directory named state_99.sqlite must be ignored
+    await writeFile(join(tempHome, "state_10.sqlite-wal"), "not-a-db", "utf8");
+    await writeFile(join(tempHome, "state_10.sqlite-shm"), "not-a-db", "utf8");
+    await writeFile(join(tempHome, "state_backup.sqlite"), "not-a-db", "utf8");
+    await writeFile(join(tempHome, "state_.sqlite"), "not-a-db", "utf8");
+    await mkdir(join(tempHome, "state_99.sqlite"));
+
+    const found = await findStateDatabases(tempHome);
+    assert.deepEqual(
+      found.map(p => p.slice(tempHome.length + 1)),
+      ["state_10.sqlite", "state_6.sqlite", "state_5.sqlite", "state_2.sqlite"],
+    );
+
+    // Must select state_10.sqlite (10 > 6 > 5 > 2 numerically, not lexicographically)
+    clearSessionCache();
+    const usageV10 = await conversationUsage(SAMPLE_THREAD_ID, { codexHome: tempHome });
+    assert.equal(usageV10.status, "ok");
+    assert.equal(usageV10.turn.id, "turn-v10");
+    assert.equal(usageV10.model, "gpt-5.4-v10");
+
+    // Corrupt state_12.sqlite placed above state_10.sqlite -> degrades safely to state_10.sqlite
+    await writeFile(join(tempHome, "state_12.sqlite"), "corrupted-sqlite-bytes", "utf8");
+    const usageFallback = await conversationUsage(SAMPLE_THREAD_ID, { codexHome: tempHome });
+    assert.equal(usageFallback.status, "ok");
+    assert.equal(usageFallback.turn.id, "turn-v10");
+    assert.equal(usageFallback.model, "gpt-5.4-v10");
+  } finally {
+    await rm(tempHome, { recursive: true, force: true });
+  }
+});
+
+test("v0.4.2 #3: SQLite state DB, schema, and thread path cache hits and invalidates on path loss, mtime change, or DB upgrade", async () => {
+  clearSessionCache();
+  const tempHome = await mkdtemp(join(tmpdir(), "codex-usage-meter-cache-"));
+  try {
+    const sessionsDir = join(tempHome, "sessions", "2025", "12", "31");
+    const archivedDir = join(tempHome, "archived_sessions");
+    await mkdir(sessionsDir, { recursive: true });
+    await mkdir(archivedDir, { recursive: true });
+
+    const threadA = "00000000-0000-4000-8000-0000000000a1";
+    const threadB = "00000000-0000-4000-8000-0000000000b2";
+    const rolloutARel = join("sessions", "2025", "12", "31", "rollout-a.jsonl");
+    const rolloutBRel = join("sessions", "2025", "12", "31", "rollout-b.jsonl");
+
+    const writeSimpleRollout = async (relPath, tid, turnId, outputTokens) => {
+      await writeFile(
+        join(tempHome, relPath),
+        [
+          JSON.stringify({
+            timestamp: "2025-12-31T10:00:00.000Z",
+            type: "session_meta",
+            payload: { id: tid, model_provider: "openai" },
+          }),
+          JSON.stringify({
+            timestamp: "2025-12-31T10:00:01.000Z",
+            type: "event_msg",
+            payload: { type: "task_started", turn_id: turnId, started_at: 1767175201 },
+          }),
+          JSON.stringify({
+            timestamp: "2025-12-31T10:00:11.000Z",
+            type: "token_usage_record",
+            payload: {
+              thread_id: tid,
+              turn_id: turnId,
+              model: "gpt-5.4",
+              turn_token_usage: { input_tokens: 2000, cached_input_tokens: 1000, output_tokens: outputTokens, total_tokens: 2000 + outputTokens },
+              thread_token_usage: { input_tokens: 2000, cached_input_tokens: 1000, output_tokens: outputTokens, total_tokens: 2000 + outputTokens },
+            },
+          }),
+          JSON.stringify({
+            timestamp: "2025-12-31T10:00:11.000Z",
+            type: "event_msg",
+            payload: { type: "task_complete", turn_id: turnId, duration_ms: 10000 },
+          }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+    };
+
+    await writeSimpleRollout(rolloutARel, threadA, "turn-a1", 400);
+    await writeSimpleRollout(rolloutBRel, threadB, "turn-b1", 600);
+
+    const db5Path = join(tempHome, "state_5.sqlite");
+    const db5 = new DatabaseSync(db5Path);
+    db5.exec(`
+      CREATE TABLE threads (
+        id TEXT PRIMARY KEY,
+        rollout_path TEXT NOT NULL,
+        model TEXT,
+        model_provider TEXT
+      );
+    `);
+    db5.prepare("INSERT INTO threads (id, rollout_path, model, model_provider) VALUES (?, ?, ?, ?)")
+      .run(threadA, rolloutARel, "gpt-5.4", "openai");
+    db5.prepare("INSERT INTO threads (id, rollout_path, model, model_provider) VALUES (?, ?, ?, ?)")
+      .run(threadB, rolloutBRel, "gpt-5.4", "openai");
+    db5.close();
+
+    // 1. First read of threadA: scans dir, opens DB, probes schema
+    const firstA = await conversationUsage(threadA, { codexHome: tempHome });
+    assert.equal(firstA.status, "ok");
+    assert.equal(firstA.turn.outputTokens, 400);
+    assert.ok(typeof firstA.activity.fileMtimeMs === "number" && firstA.activity.fileSize > 0);
+    let stats = getStateCacheStats();
+    assert.equal(stats.dirScans, 1);
+    assert.equal(stats.dbOpens, 1);
+    assert.equal(stats.schemaProbes, 1);
+    assert.equal(stats.threadHits, 0);
+
+    // 2. Repeated poll of threadA: full cache hit (ZERO extra dir scans, DB opens, or schema probes)
+    const secondA = await conversationUsage(threadA, { codexHome: tempHome });
+    assert.equal(secondA.status, "ok");
+    assert.equal(secondA.turn.outputTokens, 400);
+    stats = getStateCacheStats();
+    assert.equal(stats.dirScans, 1);
+    assert.equal(stats.dbOpens, 1);
+    assert.equal(stats.schemaProbes, 1);
+    assert.equal(stats.threadHits, 1);
+
+    // 3. First read of threadB in the SAME unchanged DB: opens DB once, REUSES cached schema (no extra pragma!)
+    const firstB = await conversationUsage(threadB, { codexHome: tempHome });
+    assert.equal(firstB.status, "ok");
+    assert.equal(firstB.turn.outputTokens, 600);
+    stats = getStateCacheStats();
+    assert.equal(stats.dirScans, 1);
+    assert.equal(stats.dbOpens, 2);
+    assert.equal(stats.schemaProbes, 1);
+
+    // 4. Cached rollout_path archived/moved & DB updated -> invalidates and recovers automatically
+    const archivedARel = join("archived_sessions", "rollout-a.jsonl");
+    await rename(join(tempHome, rolloutARel), join(tempHome, archivedARel));
+    const db5Update = new DatabaseSync(db5Path);
+    db5Update.prepare("UPDATE threads SET rollout_path = ? WHERE id = ?").run(archivedARel, threadA);
+    db5Update.close();
+    const futureTime = new Date(Date.now() + 5000);
+    await utimes(db5Path, futureTime, futureTime);
+
+    const archivedA = await conversationUsage(threadA, { codexHome: tempHome });
+    assert.equal(archivedA.status, "ok");
+    assert.equal(archivedA.turn.outputTokens, 400);
+    stats = getStateCacheStats();
+    assert.ok(stats.invalidations >= 1);
+    assert.ok(stats.dbOpens >= 3);
+
+    // 5. Upgrade to state_10.sqlite (new higher-version file in codexHome) -> rescans and switches
+    const rolloutA10Rel = join("sessions", "2025", "12", "31", "rollout-a-v10.jsonl");
+    await writeSimpleRollout(rolloutA10Rel, threadA, "turn-a10", 950);
+    const db10Path = join(tempHome, "state_10.sqlite");
+    const db10 = new DatabaseSync(db10Path);
+    db10.exec(`
+      CREATE TABLE threads (
+        id TEXT PRIMARY KEY,
+        rollout_path TEXT NOT NULL,
+        model TEXT,
+        model_provider TEXT
+      );
+    `);
+    db10.prepare("INSERT INTO threads (id, rollout_path, model, model_provider) VALUES (?, ?, ?, ?)")
+      .run(threadA, rolloutA10Rel, "gpt-5.4", "openai");
+    db10.close();
+    const newerDirTime = new Date(Date.now() + 10000);
+    await utimes(tempHome, newerDirTime, newerDirTime);
+
+    const upgradedA = await conversationUsage(threadA, { codexHome: tempHome });
+    assert.equal(upgradedA.status, "ok");
+    assert.equal(upgradedA.turn.id, "turn-a10");
+    assert.equal(upgradedA.turn.outputTokens, 950);
+
+    // 6. Cached rollout_path disappears on disk without modifying DB mtime -> triggers cache invalidation & re-probe
+    const statsBeforeMissing = getStateCacheStats();
+    await rm(join(tempHome, rolloutA10Rel));
+    const missingA = await conversationUsage(threadA, { codexHome: tempHome });
+    assert.equal(missingA.status, "not_found");
+    const statsAfterMissing = getStateCacheStats();
+    assert.ok(statsAfterMissing.invalidations > statsBeforeMissing.invalidations);
+    assert.ok(statsAfterMissing.dbOpens > statsBeforeMissing.dbOpens);
+  } finally {
+    await rm(tempHome, { recursive: true, force: true });
+  }
+});
+
+test("v0.4.2 #8: notifications/cancelled suppresses in-flight response without leaking state", async () => {
+  const sampleResult = await readRolloutFile(FIXTURE_PATH, { threadId: SAMPLE_THREAD_ID });
+
+  // Part 1: Direct handler verification (deferred resolve, deferred reject, ID reuse, unknown requestId)
+  const deferredByCall = [];
+  const handle = createMcpHandler({
+    getUsage: async () =>
+      new Promise((resolve, reject) => {
+        deferredByCall.push({ resolve, reject });
+      }),
+  });
+
+  const call1Promise = handle({
+    id: 10,
+    method: "tools/call",
+    params: { name: TOOL_NAME, arguments: {}, _meta: { thread_id: SAMPLE_THREAD_ID } },
+  });
+  const cancel1Res = await handle({
+    method: "notifications/cancelled",
+    params: { requestId: 10, reason: "user_cancelled" },
+  });
+  assert.equal(cancel1Res, null);
+  deferredByCall[0].resolve(sampleResult);
+  assert.equal(await call1Promise, null);
+
+  // Reusing id=10 later must NOT remain suppressed (proves cleanup / no memory leak)
+  const call1ReusePromise = handle({
+    id: 10,
+    method: "tools/call",
+    params: { name: TOOL_NAME, arguments: {}, _meta: { thread_id: SAMPLE_THREAD_ID } },
+  });
+  deferredByCall[1].resolve(sampleResult);
+  const reuseRes = await call1ReusePromise;
+  assert.equal(reuseRes.id, 10);
+  assert.equal(reuseRes.result.structuredContent.status, "ok");
+
+  // Cancelling an unknown requestId must be silent and must NOT taint future requests with that ID
+  assert.equal(
+    await handle({ method: "notifications/cancelled", params: { requestId: 999 } }),
+    null,
+  );
+  const call999Promise = handle({
+    id: 999,
+    method: "tools/call",
+    params: { name: TOOL_NAME, arguments: {}, _meta: { thread_id: SAMPLE_THREAD_ID } },
+  });
+  deferredByCall[2].resolve(sampleResult);
+  const res999 = await call999Promise;
+  assert.equal(res999.id, 999);
+
+  // Cancelling an in-flight request that subsequently rejects suppresses the error response
+  const callErrPromise = handle({
+    id: "req-err",
+    method: "tools/call",
+    params: { name: TOOL_NAME, arguments: {}, _meta: { thread_id: SAMPLE_THREAD_ID } },
+  });
+  assert.equal(
+    await handle({ method: "notifications/cancelled", params: { requestId: "req-err" } }),
+    null,
+  );
+  deferredByCall[3].reject(new Error("boom after cancel"));
+  assert.equal(await callErrPromise, null);
+
+  // Part 2: Stdio stream verification via startStdioServer (no stdout output for cancelled request or notifications)
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let stdout = "";
+  output.on("data", chunk => {
+    stdout += chunk.toString("utf8");
+  });
+
+  let releaseSlowCall;
+  const slowCallStarted = new Promise(resolve => {
+    const rl = startStdioServer({
+      input,
+      output,
+      getUsage: () =>
+        new Promise(resolveUsage => {
+          releaseSlowCall = () => resolveUsage(sampleResult);
+          resolve();
+        }),
+    });
+    input.on("end", () => rl.close());
+  });
+
+  input.write(
+    `${JSON.stringify({
+      jsonrpc: "2.0",
+      id: 21,
+      method: "tools/call",
+      params: { name: TOOL_NAME, arguments: {}, _meta: { thread_id: SAMPLE_THREAD_ID } },
+    })}\n`,
+  );
+  await slowCallStarted;
+
+  input.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 21 } })}\n`);
+  input.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+  input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 22, method: "ping" })}\n`);
+
+  releaseSlowCall();
+  await new Promise(resolve => setTimeout(resolve, 25));
+  input.end();
+
+  const lines = stdout
+    .trim()
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map(line => JSON.parse(line));
+  assert.equal(lines.length, 1);
+  assert.deepEqual(lines[0], { jsonrpc: "2.0", id: 22, result: {} });
+});
+
+test("v0.4.2 #6: UI idle sleep policy transitions, activity wake-up, manual wake, and version/engines alignment", async () => {
+  // Verify package.json engines.node >=22.12.0 and unified version 0.4.2
+  const pkg = JSON.parse(await readFile(join(REPO_ROOT, "package.json"), "utf8"));
+  const plugin = JSON.parse(await readFile(join(REPO_ROOT, "plugin.json"), "utf8"));
+  assert.equal(pkg.version, "0.4.2");
+  assert.equal(pkg.engines.node, ">=22.12.0");
+  assert.equal(plugin.version, "0.4.2");
+  assert.equal(SERVER_VERSION, "0.4.2");
+  assert.equal(METRICS_VERSION, "0.4.2");
+
+  // Load real ui/panel.js in a sandboxed VM (preview mode) to test its pure sleep policy directly
+  const panelSource = await readFile(join(REPO_ROOT, "ui", "panel.js"), "utf8");
+  const mockSleepBanner = { hidden: true, listeners: new Map(), addEventListener(evt, fn) { this.listeners.set(evt, fn); } };
+  const context = {
+    window: { __CODEX_USAGE_PREVIEW__: true },
+    document: {
+      hidden: false,
+      getElementById: id => (id === "sleep-banner" ? mockSleepBanner : null),
+      createElement: () => ({}),
+      createDocumentFragment: () => ({}),
+    },
+    Intl,
+    Date,
+    setTimeout,
+    clearTimeout,
+  };
+  vm.runInNewContext(panelSource, context, { filename: "ui/panel.js" });
+
+  const panelApi = context.window.__codexUsagePanel;
+  assert.equal(panelApi.version, "0.4.2");
+  const {
+    POLL_INTERVAL_MS,
+    IDLE_SLEEP_THRESHOLD_MS,
+    SLEEP_PROBE_INTERVAL_MS,
+    createIdleSleepState,
+    evaluateSleepTransition,
+    evaluateSleepErrorTransition,
+    wakeFromSleep,
+  } = panelApi.sleepPolicy;
+
+  assert.equal(POLL_INTERVAL_MS, 2000);
+  assert.equal(IDLE_SLEEP_THRESHOLD_MS, 60000);
+  assert.ok(SLEEP_PROBE_INTERVAL_MS >= 15000);
+
+  const idlePayload = {
+    status: "ok",
+    threadId: SAMPLE_THREAD_ID,
+    model: "gpt-5.4",
+    provider: "openai",
+    turn: { id: "turn-1", inProgress: false, durationMs: 12000, outputTokens: 500, inputTokens: 4000, reasoningOutputTokens: 100 },
+    session: { totalTokens: 4500, outputTokens: 500, inputTokens: 4000 },
+    models: [{ model: "gpt-5.4" }],
+    warnings: [],
+    activity: { fileMtimeMs: 1767175212000, fileSize: 1024, lastEventAtMs: 1767175212000 },
+  };
+
+  // 1. First observation records signature and stays awake
+  let state = createIdleSleepState(1000);
+  let t = evaluateSleepTransition(state, idlePayload, 1000);
+  state = t.nextState;
+  assert.equal(state.sleeping, false);
+  assert.equal(t.nextPollDelayMs, POLL_INTERVAL_MS);
+
+  // 2. Just before 60s threshold -> still awake
+  t = evaluateSleepTransition(state, idlePayload, 1000 + IDLE_SLEEP_THRESHOLD_MS - 1);
+  state = t.nextState;
+  assert.equal(state.sleeping, false);
+  assert.equal(t.enteredSleep, false);
+  assert.equal(t.nextPollDelayMs, POLL_INTERVAL_MS);
+
+  // 3. At 60s idle with no change and inProgress=false -> enters sleep mode
+  t = evaluateSleepTransition(state, idlePayload, 1000 + IDLE_SLEEP_THRESHOLD_MS);
+  state = t.nextState;
+  assert.equal(state.sleeping, true);
+  assert.equal(t.enteredSleep, true);
+  assert.equal(t.nextPollDelayMs, SLEEP_PROBE_INTERVAL_MS);
+
+  // 4. Subsequent unchanged probe while sleeping stays in sleep mode
+  t = evaluateSleepTransition(state, idlePayload, 1000 + IDLE_SLEEP_THRESHOLD_MS + SLEEP_PROBE_INTERVAL_MS);
+  state = t.nextState;
+  assert.equal(state.sleeping, true);
+  assert.equal(t.enteredSleep, false);
+  assert.equal(t.wokeUp, false);
+  assert.equal(t.nextPollDelayMs, SLEEP_PROBE_INTERVAL_MS);
+
+  // 5. File mtime change wakes automatically and restores 2s polling
+  const mtimeUpdatedPayload = {
+    ...idlePayload,
+    activity: { ...idlePayload.activity, fileMtimeMs: 1767175300000 },
+  };
+  t = evaluateSleepTransition(state, mtimeUpdatedPayload, 100000);
+  state = t.nextState;
+  assert.equal(state.sleeping, false);
+  assert.equal(t.wokeUp, true);
+  assert.equal(t.nextPollDelayMs, POLL_INTERVAL_MS);
+
+  // 6. Active turn (inProgress=true) NEVER enters sleep even after 5 minutes
+  const livePayload = {
+    ...mtimeUpdatedPayload,
+    turn: { ...mtimeUpdatedPayload.turn, inProgress: true },
+  };
+  t = evaluateSleepTransition(state, livePayload, 102000);
+  state = t.nextState;
+  t = evaluateSleepTransition(state, livePayload, 402000);
+  state = t.nextState;
+  assert.equal(state.sleeping, false);
+  assert.equal(t.nextPollDelayMs, POLL_INTERVAL_MS);
+
+  // 7. Manual wake clears sleep and grants a fresh 60s active polling window
+  const sleepingState = evaluateSleepTransition(
+    evaluateSleepTransition(createIdleSleepState(1000), idlePayload, 1000).nextState,
+    idlePayload,
+    70000,
+  ).nextState;
+  assert.equal(sleepingState.sleeping, true);
+
+  const wokenState = wakeFromSleep(sleepingState, 80000);
+  assert.equal(wokenState.sleeping, false);
+  const afterWakeUnchanged = evaluateSleepTransition(wokenState, idlePayload, 100000);
+  assert.equal(afterWakeUnchanged.nextState.sleeping, false);
+  assert.equal(afterWakeUnchanged.nextPollDelayMs, POLL_INTERVAL_MS);
+  const afterWakeExpired = evaluateSleepTransition(wokenState, idlePayload, 80000 + IDLE_SLEEP_THRESHOLD_MS);
+  assert.equal(afterWakeExpired.nextState.sleeping, true);
+  assert.equal(afterWakeExpired.nextPollDelayMs, SLEEP_PROBE_INTERVAL_MS);
+
+  // 8. Repeated RPC errors eventually back off to sleep too
+  const errTransition = evaluateSleepErrorTransition(wokenState, 80000 + IDLE_SLEEP_THRESHOLD_MS);
+  assert.equal(errTransition.nextState.sleeping, true);
+  assert.equal(errTransition.enteredSleep, true);
+  assert.equal(errTransition.nextPollDelayMs, SLEEP_PROBE_INTERVAL_MS);
+
+  // 9. Sleep banner toggle & click in preview
+  panelApi.setSleepState(true);
+  assert.equal(mockSleepBanner.hidden, false);
+  mockSleepBanner.listeners.get("click")();
+  assert.equal(mockSleepBanner.hidden, true);
+});
+
+test("v0.4.2 #6: live panel runtime pauses when hidden, enters sleep after 60s, and wakes on click/focus/visibility/push", async () => {
+  const panelSource = await readFile(join(REPO_ROOT, "ui", "panel.js"), "utf8");
+  let fakeNow = 100000;
+  let nextTimerId = 1;
+  const activeTimers = new Map();
+  const windowListeners = new Map();
+  const documentListeners = new Map();
+  const elements = new Map();
+  const parentMessages = [];
+
+  function makeElement(id) {
+    const listeners = new Map();
+    const elem = {
+      id,
+      hidden: id === "sleep-banner" || id === "content" || id === "warnings" || id === "notice",
+      textContent: "",
+      title: "",
+      open: false,
+      style: { width: "", setProperty() {} },
+      dataset: {},
+      classList: { toggle() {} },
+      appendChild() {},
+      setAttribute() {},
+      addEventListener(type, fn) {
+        listeners.set(type, fn);
+      },
+      trigger(type) {
+        const fn = listeners.get(type);
+        if (fn) fn();
+      },
+    };
+    elements.set(id, elem);
+    return elem;
+  }
+
+  const sleepBanner = makeElement("sleep-banner");
+  const mockParent = {
+    postMessage(msg) {
+      parentMessages.push(msg);
+    },
+  };
+  const mockWindow = {
+    parent: mockParent,
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, []);
+      windowListeners.get(type).push(fn);
+    },
+  };
+  const mockDocument = {
+    hidden: false,
+    documentElement: { dataset: {}, style: { setProperty() {} } },
+    getElementById(id) {
+      return elements.get(id) ?? makeElement(id);
+    },
+    createElement: () => makeElement("dynamic"),
+    createDocumentFragment: () => ({ appendChild() {} }),
+    addEventListener(type, fn) {
+      if (!documentListeners.has(type)) documentListeners.set(type, []);
+      documentListeners.get(type).push(fn);
+    },
+  };
+
+  const FakeDate = class extends Date {
+    static now() {
+      return fakeNow;
+    }
+  };
+
+  function fakeSetTimeout(fn, delay) {
+    const id = nextTimerId++;
+    activeTimers.set(id, { fn, delay });
+    return id;
+  }
+
+  function fakeClearTimeout(id) {
+    activeTimers.delete(id);
+  }
+
+  function emitWindow(type, event = {}) {
+    for (const fn of windowListeners.get(type) ?? []) {
+      fn(event);
+    }
+  }
+
+  function emitDocument(type) {
+    for (const fn of documentListeners.get(type) ?? []) {
+      fn();
+    }
+  }
+
+  function respondRpc(id, result) {
+    emitWindow("message", {
+      source: mockParent,
+      origin: "https://codex.local",
+      data: { jsonrpc: "2.0", id, result },
+    });
+  }
+
+  function flushMicrotasks() {
+    return new Promise(resolve => setImmediate(resolve));
+  }
+
+  const context = {
+    window: mockWindow,
+    document: mockDocument,
+    Intl,
+    Date: FakeDate,
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+  };
+  vm.runInNewContext(panelSource, context, { filename: "ui/panel.js" });
+
+  // 1. Complete ui/initialize handshake
+  assert.equal(parentMessages.length, 1);
+  assert.equal(parentMessages[0].method, "ui/initialize");
+  respondRpc(parentMessages[0].id, { hostContext: { theme: "dark" } });
+  await flushMicrotasks();
+
+  // Should send ui/notifications/initialized and schedule immediate refresh (delay 0)
+  assert.equal(parentMessages[1].method, "ui/notifications/initialized");
+  assert.equal(activeTimers.size, 1);
+  let [[timerId, timerEntry]] = [...activeTimers.entries()];
+  assert.equal(timerEntry.delay, 0);
+
+  const idleResult = {
+    structuredContent: {
+      version: "0.4.2",
+      status: "ok",
+      message: null,
+      threadId: SAMPLE_THREAD_ID,
+      model: "gpt-5.4",
+      provider: "openai",
+      turn: { id: "turn-1", inProgress: false, durationMs: 10000, outputTokens: 500, inputTokens: 4000, reasoningOutputTokens: 100 },
+      session: { totalTokens: 4500, outputTokens: 500, inputTokens: 4000 },
+      models: [{ model: "gpt-5.4", requests: 1, inputTokens: 4000, outputTokens: 500, totalTokens: 4500 }],
+      warnings: [],
+      activity: { fileMtimeMs: 1767175210000, fileSize: 2048, lastEventAtMs: 1767175210000 },
+    },
+  };
+
+  // Run initial refresh -> schedules 2000ms active poll
+  activeTimers.delete(timerId);
+  timerEntry.fn();
+  const call1 = parentMessages.at(-1);
+  assert.equal(call1.method, "tools/call");
+  respondRpc(call1.id, idleResult);
+  await flushMicrotasks();
+  assert.equal(sleepBanner.hidden, true);
+  [[timerId, timerEntry]] = [...activeTimers.entries()];
+  assert.equal(timerEntry.delay, 2000);
+
+  // 2. Advance 60s with identical idle payload -> enters sleep mode (30000ms probe, banner visible)
+  fakeNow += 60000;
+  activeTimers.delete(timerId);
+  timerEntry.fn();
+  const call2 = parentMessages.at(-1);
+  respondRpc(call2.id, idleResult);
+  await flushMicrotasks();
+  assert.equal(sleepBanner.hidden, false);
+  [[timerId, timerEntry]] = [...activeTimers.entries()];
+  assert.equal(timerEntry.delay, 30000);
+
+  // 3. Page hidden -> pauses all timers (0 active timers)
+  mockDocument.hidden = true;
+  emitDocument("visibilitychange");
+  assert.equal(activeTimers.size, 0);
+
+  // 4. Page visible again -> wakes up and schedules immediate refresh (0ms)
+  mockDocument.hidden = false;
+  fakeNow += 5000;
+  emitDocument("visibilitychange");
+  assert.equal(sleepBanner.hidden, true);
+  [[timerId, timerEntry]] = [...activeTimers.entries()];
+  assert.equal(timerEntry.delay, 0);
+
+  // Run poll and let it sleep again after 60s
+  activeTimers.delete(timerId);
+  timerEntry.fn();
+  respondRpc(parentMessages.at(-1).id, idleResult);
+  await flushMicrotasks();
+  [[timerId, timerEntry]] = [...activeTimers.entries()];
+  fakeNow += 60000;
+  activeTimers.delete(timerId);
+  timerEntry.fn();
+  respondRpc(parentMessages.at(-1).id, idleResult);
+  await flushMicrotasks();
+  assert.equal(sleepBanner.hidden, false);
+
+  // 5. Window focus while sleeping -> wakes immediately (0ms)
+  fakeNow += 1000;
+  emitWindow("focus");
+  assert.equal(sleepBanner.hidden, true);
+  [[timerId, timerEntry]] = [...activeTimers.entries()];
+  assert.equal(timerEntry.delay, 0);
+
+  // Let it sleep again, then wake via click on #sleep-banner
+  activeTimers.delete(timerId);
+  timerEntry.fn();
+  respondRpc(parentMessages.at(-1).id, idleResult);
+  await flushMicrotasks();
+  [[timerId, timerEntry]] = [...activeTimers.entries()];
+  fakeNow += 60000;
+  activeTimers.delete(timerId);
+  timerEntry.fn();
+  respondRpc(parentMessages.at(-1).id, idleResult);
+  await flushMicrotasks();
+  assert.equal(sleepBanner.hidden, false);
+
+  // 6. Click #sleep-banner -> wakes immediately (0ms)
+  fakeNow += 1000;
+  sleepBanner.trigger("click");
+  assert.equal(sleepBanner.hidden, true);
+  [[timerId, timerEntry]] = [...activeTimers.entries()];
+  assert.equal(timerEntry.delay, 0);
+
+  // Let it sleep one more time, then wake via host tool-result push with inProgress=true
+  activeTimers.delete(timerId);
+  timerEntry.fn();
+  respondRpc(parentMessages.at(-1).id, idleResult);
+  await flushMicrotasks();
+  [[timerId, timerEntry]] = [...activeTimers.entries()];
+  fakeNow += 60000;
+  activeTimers.delete(timerId);
+  timerEntry.fn();
+  respondRpc(parentMessages.at(-1).id, idleResult);
+  await flushMicrotasks();
+  assert.equal(sleepBanner.hidden, false);
+
+  // 7. Host push with inProgress=true -> auto-exits sleep and resumes 2000ms polling
+  fakeNow += 2000;
+  emitWindow("message", {
+    source: mockParent,
+    origin: "https://codex.local",
+    data: {
+      jsonrpc: "2.0",
+      method: "ui/notifications/tool-result",
+      params: {
+        structuredContent: {
+          ...idleResult.structuredContent,
+          turn: { ...idleResult.structuredContent.turn, inProgress: true },
+        },
+      },
+    },
+  });
+  assert.equal(sleepBanner.hidden, true);
+  [[timerId, timerEntry]] = [...activeTimers.entries()];
+  assert.equal(timerEntry.delay, 2000);
 });

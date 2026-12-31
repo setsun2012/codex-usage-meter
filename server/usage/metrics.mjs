@@ -1,4 +1,4 @@
-export const METRICS_VERSION = "0.4.1";
+export const METRICS_VERSION = "0.4.2";
 
 const NON_MODEL_ITEM_TYPES = new Set([
   "commandexecution",
@@ -336,6 +336,7 @@ export function createUsageEnvelope({
   session = createEmptySession(),
   models = [],
   warnings = [],
+  activity = null,
 } = {}) {
   return {
     version,
@@ -348,6 +349,11 @@ export function createUsageEnvelope({
     session,
     models,
     warnings,
+    activity: activity ?? {
+      fileMtimeMs: null,
+      fileSize: null,
+      lastEventAtMs: null,
+    },
   };
 }
 
@@ -361,6 +367,16 @@ export class ConversationMetrics {
   #models = new Map();
   #currentTurnId = null;
   #warnings = new Set();
+  #lastEventAtMs = null;
+
+  #recordEventTime(ms) {
+    if (typeof ms === "number" && Number.isFinite(ms) && ms > 0) {
+      const truncated = Math.trunc(ms);
+      if (this.#lastEventAtMs == null || truncated > this.#lastEventAtMs) {
+        this.#lastEventAtMs = truncated;
+      }
+    }
+  }
 
   #getOrCreateTurn(turnId) {
     if (!turnId || typeof turnId !== "string") return null;
@@ -373,6 +389,7 @@ export class ConversationMetrics {
         hasTaskStarted: false,
         inProgress: false,
         completed: false,
+        aborted: false,
         startedAtSec: null,
         startedAtTimestampMs: null,
         completedAtSec: null,
@@ -464,6 +481,7 @@ export class ConversationMetrics {
     const normalizedThreadId = typeof threadId === "string" ? threadId.toLowerCase() : null;
 
     if (record.type === "session_meta") {
+      this.#recordEventTime(parseIsoTimestampMs(record.timestamp));
       if (typeof payload.model_provider === "string" && payload.model_provider) {
         this.#provider = payload.model_provider;
       }
@@ -475,6 +493,7 @@ export class ConversationMetrics {
     }
 
     if (record.type === "turn_context") {
+      this.#recordEventTime(parseIsoTimestampMs(record.timestamp));
       if (typeof payload.model === "string" && payload.model) {
         this.#model = payload.model;
         const turnId = typeof payload.turn_id === "string" && payload.turn_id ? payload.turn_id : this.#currentTurnId;
@@ -492,6 +511,8 @@ export class ConversationMetrics {
         return;
       }
 
+      this.#recordEventTime(parseIsoTimestampMs(record.timestamp));
+
       if (typeof payload.model === "string" && payload.model) {
         this.#model = payload.model;
       }
@@ -507,7 +528,8 @@ export class ConversationMetrics {
         this.#threadUsage = threadUsage;
       }
 
-      const turnId = typeof payload.turn_id === "string" && payload.turn_id ? payload.turn_id : this.#currentTurnId;
+      const explicitTurnId = typeof payload.turn_id === "string" && payload.turn_id ? payload.turn_id : null;
+      const turnId = explicitTurnId ?? this.#currentTurnId;
       const singleUsage = parseUsageBlock(payload.usage);
       const parsedTurnUsage = parseUsageBlock(payload.turn_token_usage);
       let turn = null;
@@ -515,7 +537,10 @@ export class ConversationMetrics {
 
       if (turnId) {
         turn = this.#getOrCreateTurn(turnId);
-        if (!this.#currentTurnId) {
+        if (
+          !this.#currentTurnId ||
+          (explicitTurnId && explicitTurnId !== this.#currentTurnId && !turn.completed && !turn.aborted)
+        ) {
           this.#currentTurnId = turnId;
         }
         if (typeof payload.model === "string" && payload.model) {
@@ -602,6 +627,7 @@ export class ConversationMetrics {
       if (tsMs != null) {
         turn.startedAtTimestampMs = tsMs;
       }
+      this.#recordEventTime(tsMs ?? (isPositiveFinite(payload.started_at) ? payload.started_at * 1000 : null));
       if (turn.legacyBaseline == null) {
         turn.legacyBaseline = this.#legacyUsage ? { ...this.#legacyUsage } : {
           inputTokens: 0,
@@ -641,6 +667,7 @@ export class ConversationMetrics {
       if (tsMs != null) {
         turn.completedAtTimestampMs = tsMs;
       }
+      this.#recordEventTime(tsMs ?? (isPositiveFinite(payload.completed_at) ? payload.completed_at * 1000 : null));
       if (isSafeCounter(payload.time_to_first_token_ms)) {
         turn.ttftMs = payload.time_to_first_token_ms;
       }
@@ -652,16 +679,19 @@ export class ConversationMetrics {
       if (!turnId) return;
       const turn = this.#getOrCreateTurn(turnId);
       turn.inProgress = false;
+      turn.aborted = true;
       const tsMs = parseIsoTimestampMs(record.timestamp);
       if (tsMs != null && turn.completedAtTimestampMs == null) {
         turn.completedAtTimestampMs = tsMs;
       }
+      this.#recordEventTime(tsMs);
       return;
     }
 
     if (payload.type === "token_count") {
       const usage = parseUsageBlock(payload.info?.total_token_usage);
       if (!usage) return;
+      this.#recordEventTime(parseIsoTimestampMs(record.timestamp));
       this.#legacyUsage = usage;
       if (this.#currentTurnId) {
         const turn = this.#turns.get(this.#currentTurnId);
@@ -688,6 +718,7 @@ export class ConversationMetrics {
 
       const turn = this.#getOrCreateTurn(turnId);
       turn.nonModelIntervals.push([startMs, endMs]);
+      this.#recordEventTime(endMs);
     }
   }
 
@@ -744,6 +775,11 @@ export class ConversationMetrics {
       }
     }
     if (applied) {
+      if (isPositiveFinite(historyTurn.completedAt)) {
+        this.#recordEventTime(historyTurn.completedAt * 1000);
+      } else if (isPositiveFinite(historyTurn.startedAt)) {
+        this.#recordEventTime(historyTurn.startedAt * 1000);
+      }
       this.#warnings.add("部分轮次计时来自 thread_history_1.sqlite 备份记录。");
     }
     return applied;
@@ -770,6 +806,8 @@ export class ConversationMetrics {
     nowMs = Date.now(),
     message = null,
     extraWarnings = [],
+    fileMtimeMs = null,
+    fileSize = null,
   } = {}) {
     const warnings = new Set(this.#warnings);
     for (const warning of extraWarnings) {
@@ -1063,6 +1101,11 @@ export class ConversationMetrics {
       session,
       models,
       warnings: [...warnings],
+      activity: {
+        fileMtimeMs: typeof fileMtimeMs === "number" && Number.isFinite(fileMtimeMs) ? Math.trunc(fileMtimeMs) : null,
+        fileSize: isSafeCounter(fileSize) ? fileSize : null,
+        lastEventAtMs: this.#lastEventAtMs,
+      },
     });
   }
 }

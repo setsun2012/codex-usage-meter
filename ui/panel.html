@@ -15,6 +15,11 @@
 
     <div id="notice" class="notice-banner notice-info" role="status" hidden></div>
 
+    <button type="button" id="sleep-banner" class="sleep-banner" aria-live="polite" hidden>
+      <span class="sleep-dot" aria-hidden="true"></span>
+      <span class="sleep-text">已休眠 · 点击刷新或聚焦唤醒</span>
+    </button>
+
     <section id="empty-state" class="empty-card" aria-live="polite">
       <div class="empty-badge" aria-hidden="true">
         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -190,7 +195,7 @@
         <span id="model-tag" class="meta-pill" hidden></span>
         <span id="provider-tag" class="meta-pill" hidden></span>
       </div>
-      <span id="version-tag" class="version-text">v0.4.1</span>
+      <span id="version-tag" class="version-text">v0.4.2</span>
     </footer>
   </main>
   <script>/* panel.js */</script>

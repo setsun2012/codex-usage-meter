@@ -1,4 +1,4 @@
-import { access, open, realpath } from "node:fs/promises";
+import { access, open, readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -10,6 +10,8 @@ import {
 } from "./metrics.mjs";
 
 const THREAD_ID_PATTERN = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const STATE_DB_FILENAME_PATTERN = /^state_(\d+)\.sqlite$/i;
+const OPTIONAL_THREAD_COLUMNS = ["attached_thread_parent_id", "model", "model_provider"];
 const RELEVANT_RECORD_MARKERS = [
   "token_usage_record",
   "token_count",
@@ -23,13 +25,36 @@ const RELEVANT_RECORD_MARKERS = [
 const MAX_HEADER_BYTES = 1024 * 1024;
 const READ_CHUNK_BYTES = 128 * 1024;
 const MAX_CACHED_SESSIONS = 8;
+const MAX_CACHED_STATE_DBS = 8;
+const MAX_CACHED_THREADS_PER_DB = 64;
 const SQLITE_TIMEOUT_MS = 1000;
 
 const cachedSessions = new Map();
+const stateDbCache = new Map();
 const pendingReads = new Map();
+
+const stateCacheStats = {
+  dirScans: 0,
+  dbOpens: 0,
+  schemaProbes: 0,
+  threadHits: 0,
+  threadMisses: 0,
+  invalidations: 0,
+};
 
 export function clearSessionCache() {
   cachedSessions.clear();
+  stateDbCache.clear();
+  stateCacheStats.dirScans = 0;
+  stateCacheStats.dbOpens = 0;
+  stateCacheStats.schemaProbes = 0;
+  stateCacheStats.threadHits = 0;
+  stateCacheStats.threadMisses = 0;
+  stateCacheStats.invalidations = 0;
+}
+
+export function getStateCacheStats() {
+  return { ...stateCacheStats };
 }
 
 function defaultCodexHome() {
@@ -45,32 +70,290 @@ async function fileExists(filePath) {
   }
 }
 
-async function lookupStateThread(codexHome, threadId) {
-  const dbPath = join(codexHome, "state_5.sqlite");
-  if (!(await fileExists(dbPath))) return null;
+function parseStateDbVersion(fileName) {
+  if (typeof fileName !== "string") return null;
+  const match = STATE_DB_FILENAME_PATTERN.exec(fileName);
+  if (!match) return null;
+  try {
+    return BigInt(match[1]);
+  } catch {
+    return null;
+  }
+}
 
+function arraysEqual(left, right) {
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
+function setBoundedMapEntry(map, key, value, maxSize) {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > maxSize) {
+    map.delete(map.keys().next().value);
+  }
+}
+
+function invalidateStateCache(codexHome) {
+  const cacheKey = resolve(codexHome);
+  if (stateDbCache.delete(cacheKey)) {
+    stateCacheStats.invalidations += 1;
+  }
+}
+
+async function getDirSignature(dirPath) {
+  try {
+    const info = await stat(dirPath);
+    if (!info.isDirectory()) return null;
+    return `${info.dev}:${info.ino}:${info.mtimeMs}:${info.ctimeMs}`;
+  } catch (error) {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+    throw error;
+  }
+}
+
+async function getDbFileSignature(dbPath) {
+  try {
+    const info = await stat(dbPath);
+    if (!info.isFile()) return null;
+    let walSig = "-";
+    try {
+      const walInfo = await stat(`${dbPath}-wal`);
+      if (walInfo.isFile()) {
+        walSig = `${walInfo.size}:${walInfo.mtimeMs}:${walInfo.ctimeMs}`;
+      }
+    } catch (error) {
+      if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+    }
+    return `${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}|${walSig}`;
+  } catch (error) {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+    throw error;
+  }
+}
+
+/**
+ * Scan codexHome for state_<N>.sqlite files sorted by numeric version descending.
+ */
+export async function findStateDatabases(codexHome) {
+  stateCacheStats.dirScans += 1;
+  let entries;
+  try {
+    entries = await readdir(codexHome, { withFileTypes: true });
+  } catch (error) {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return [];
+    throw error;
+  }
+
+  const candidates = [];
+  for (const entry of entries) {
+    if (entry.isDirectory()) continue;
+    const version = parseStateDbVersion(entry.name);
+    if (version === null) continue;
+    candidates.push({ name: entry.name, version });
+  }
+
+  candidates.sort((a, b) => {
+    if (a.version !== b.version) return a.version > b.version ? -1 : 1;
+    if (a.name.length !== b.name.length) return a.name.length - b.name.length;
+    return a.name.localeCompare(b.name);
+  });
+
+  return candidates.map(item => join(codexHome, item.name));
+}
+
+function probeThreadsColumns(database) {
+  stateCacheStats.schemaProbes += 1;
+  const cols = new Set(
+    database
+      .prepare("SELECT name FROM pragma_table_info('threads')")
+      .all()
+      .map(row => row.name),
+  );
+  if (!cols.has("rollout_path")) return null;
+
+  const selectCols = ["rollout_path"];
+  for (const col of OPTIONAL_THREAD_COLUMNS) {
+    if (cols.has(col)) selectCols.push(col);
+  }
+  return selectCols;
+}
+
+function queryThreadRow(dbPath, selectCols, threadId) {
   let database = null;
   try {
+    stateCacheStats.dbOpens += 1;
     database = new DatabaseSync(dbPath, { readOnly: true, timeout: SQLITE_TIMEOUT_MS });
-    const cols = new Set(
-      database
-        .prepare("SELECT name FROM pragma_table_info('threads')")
-        .all()
-        .map(row => row.name),
-    );
-    if (!cols.has("rollout_path")) return null;
-
-    const selectCols = ["rollout_path"];
-    if (cols.has("attached_thread_parent_id")) selectCols.push("attached_thread_parent_id");
-    if (cols.has("model")) selectCols.push("model");
-    if (cols.has("model_provider")) selectCols.push("model_provider");
-
-    return database
+    const row = database
       .prepare(`SELECT ${selectCols.join(", ")} FROM threads WHERE id = ?`)
       .get(threadId) ?? null;
+    return row ? { ...row } : null;
   } finally {
     if (database) database.close();
   }
+}
+
+async function lookupStateThread(codexHome, threadId, { bypassCache = false, forceRefresh = false } = {}) {
+  const cacheKey = resolve(codexHome);
+  const dirSig = await getDirSignature(codexHome);
+  if (!dirSig) {
+    stateDbCache.delete(cacheKey);
+    return { row: null, fromCache: false };
+  }
+
+  let entry = bypassCache || forceRefresh ? null : stateDbCache.get(cacheKey);
+  let countedMiss = false;
+  let preScannedCandidates = null;
+
+  if (entry) {
+    if (entry.dirSig !== dirSig) {
+      const nextCandidates = await findStateDatabases(codexHome);
+      if (!arraysEqual(entry.candidates, nextCandidates)) {
+        stateDbCache.delete(cacheKey);
+        stateCacheStats.invalidations += 1;
+        entry = null;
+        preScannedCandidates = nextCandidates;
+      } else {
+        entry.dirSig = dirSig;
+      }
+    }
+  }
+
+  if (entry && entry.skippedHigherSigs?.length > 0) {
+    for (const skipped of entry.skippedHigherSigs) {
+      const currentSig = await getDbFileSignature(skipped.path);
+      if (currentSig !== skipped.sig) {
+        stateDbCache.delete(cacheKey);
+        stateCacheStats.invalidations += 1;
+        entry = null;
+        break;
+      }
+    }
+  }
+
+  if (entry) {
+    if (entry.dbPath === null) {
+      setBoundedMapEntry(stateDbCache, cacheKey, entry, MAX_CACHED_STATE_DBS);
+      return { row: null, fromCache: true };
+    }
+
+    const currentDbSig = await getDbFileSignature(entry.dbPath);
+    if (!currentDbSig || currentDbSig !== entry.dbSig) {
+      stateDbCache.delete(cacheKey);
+      stateCacheStats.invalidations += 1;
+      entry = null;
+    } else if (entry.threads.has(threadId)) {
+      const cachedRow = entry.threads.get(threadId);
+      setBoundedMapEntry(entry.threads, threadId, cachedRow, MAX_CACHED_THREADS_PER_DB);
+      setBoundedMapEntry(stateDbCache, cacheKey, entry, MAX_CACHED_STATE_DBS);
+      stateCacheStats.threadHits += 1;
+      return { row: { ...cachedRow }, fromCache: true };
+    } else if (entry.selectCols) {
+      countedMiss = true;
+      stateCacheStats.threadMisses += 1;
+      try {
+        const row = queryThreadRow(entry.dbPath, entry.selectCols, threadId);
+        if (row?.rollout_path) {
+          setBoundedMapEntry(entry.threads, threadId, row, MAX_CACHED_THREADS_PER_DB);
+        }
+        setBoundedMapEntry(stateDbCache, cacheKey, entry, MAX_CACHED_STATE_DBS);
+        return { row: row ? { ...row } : null, fromCache: false };
+      } catch {
+        // Schema or DB state changed unexpectedly; invalidate and fall through to full re-probe.
+        stateDbCache.delete(cacheKey);
+        stateCacheStats.invalidations += 1;
+        entry = null;
+      }
+    }
+  }
+
+  if (!countedMiss) {
+    stateCacheStats.threadMisses += 1;
+  }
+
+  const candidates = preScannedCandidates ?? (await findStateDatabases(codexHome));
+  if (candidates.length === 0) {
+    if (!bypassCache) {
+      setBoundedMapEntry(
+        stateDbCache,
+        cacheKey,
+        {
+          dirSig,
+          candidates: [],
+          dbPath: null,
+          dbSig: null,
+          selectCols: null,
+          skippedHigherSigs: [],
+          threads: new Map(),
+        },
+        MAX_CACHED_STATE_DBS,
+      );
+    }
+    return { row: null, fromCache: false };
+  }
+
+  let lastError = null;
+  const skippedHigherSigs = [];
+  for (const candidatePath of candidates) {
+    const dbSig = await getDbFileSignature(candidatePath);
+    if (!dbSig) {
+      skippedHigherSigs.push({ path: candidatePath, sig: null });
+      continue;
+    }
+
+    let database = null;
+    try {
+      stateCacheStats.dbOpens += 1;
+      database = new DatabaseSync(candidatePath, { readOnly: true, timeout: SQLITE_TIMEOUT_MS });
+      const selectCols = probeThreadsColumns(database);
+      if (!selectCols) {
+        skippedHigherSigs.push({ path: candidatePath, sig: dbSig });
+        continue;
+      }
+
+      const rawRow = database
+        .prepare(`SELECT ${selectCols.join(", ")} FROM threads WHERE id = ?`)
+        .get(threadId) ?? null;
+      const row = rawRow ? { ...rawRow } : null;
+
+      if (!bypassCache) {
+        const threads = new Map();
+        if (row?.rollout_path) {
+          threads.set(threadId, row);
+        }
+        setBoundedMapEntry(
+          stateDbCache,
+          cacheKey,
+          {
+            dirSig,
+            candidates,
+            dbPath: candidatePath,
+            dbSig,
+            selectCols,
+            skippedHigherSigs,
+            threads,
+          },
+          MAX_CACHED_STATE_DBS,
+        );
+      }
+
+      return { row: row ? { ...row } : null, fromCache: false };
+    } catch (error) {
+      lastError = error;
+      skippedHigherSigs.push({ path: candidatePath, sig: dbSig });
+    } finally {
+      if (database) database.close();
+    }
+  }
+
+  stateDbCache.delete(cacheKey);
+  if (lastError) {
+    throw lastError;
+  }
+  return { row: null, fromCache: false };
 }
 
 async function lookupThreadHistory(codexHome, threadId, targetTurnId = null) {
@@ -267,6 +550,11 @@ export async function readRolloutFile(filePath, { threadId = null, nowMs = Date.
         status: "empty",
         message: "等待 Codex 写入当前对话的用量。",
         threadId: resolvedThreadId,
+        activity: {
+          fileMtimeMs: Math.trunc(stat.mtimeMs),
+          fileSize: stat.size,
+          lastEventAtMs: null,
+        },
       });
     }
 
@@ -277,6 +565,8 @@ export async function readRolloutFile(filePath, { threadId = null, nowMs = Date.
       version,
       nowMs,
       message: null,
+      fileMtimeMs: stat.mtimeMs,
+      fileSize: stat.size,
     });
   } catch (error) {
     if (error.code === "ENOENT") {
@@ -298,12 +588,14 @@ export async function readRolloutFile(filePath, { threadId = null, nowMs = Date.
   }
 }
 
-async function readSession(codexHome, threadId, row, { nowMs, version, bypassCache = false }) {
+async function readSession(codexHome, threadId, row, { nowMs, version, bypassCache = false, resolvedPath = undefined }) {
   let file;
   const cacheKey = `${codexHome}\0${threadId}`;
 
   try {
-    const filePath = await resolveSessionPath(codexHome, row?.rollout_path);
+    const filePath = resolvedPath !== undefined
+      ? resolvedPath
+      : await resolveSessionPath(codexHome, row?.rollout_path);
     if (!filePath) {
       const historyTurn = await lookupThreadHistory(codexHome, threadId);
       if (historyTurn) {
@@ -361,6 +653,11 @@ async function readSession(codexHome, threadId, row, { nowMs, version, bypassCac
           threadId,
           model: row?.model ?? null,
           provider: row?.model_provider ?? null,
+          activity: {
+            fileMtimeMs: Math.trunc(stat.mtimeMs),
+            fileSize: stat.size,
+            lastEventAtMs: null,
+          },
         });
       }
 
@@ -399,7 +696,13 @@ async function readSession(codexHome, threadId, row, { nowMs, version, bypassCac
       }
     }
 
-    const result = entry.metrics.snapshot({ threadId, version, nowMs });
+    const result = entry.metrics.snapshot({
+      threadId,
+      version,
+      nowMs,
+      fileMtimeMs: entry.mtime,
+      fileSize: entry.size,
+    });
     if (result.status === "empty" && !result.message) {
       result.message = "等待 Codex 写入当前对话的用量。";
     }
@@ -425,10 +728,45 @@ async function readSession(codexHome, threadId, row, { nowMs, version, bypassCac
   }
 }
 
+async function readConversationForThread(codexHome, threadId, options) {
+  let lookup = await lookupStateThread(codexHome, threadId, { bypassCache: options.bypassCache });
+  let resolvedPath;
+
+  if (lookup.row?.rollout_path) {
+    resolvedPath = await resolveSessionPath(codexHome, lookup.row.rollout_path);
+    if (!resolvedPath && lookup.fromCache) {
+      invalidateStateCache(codexHome);
+      lookup = await lookupStateThread(codexHome, threadId, {
+        bypassCache: options.bypassCache,
+        forceRefresh: true,
+      });
+      resolvedPath = lookup.row?.rollout_path
+        ? await resolveSessionPath(codexHome, lookup.row.rollout_path)
+        : null;
+    }
+  } else {
+    resolvedPath = null;
+  }
+
+  let result = await readSession(codexHome, threadId, lookup.row, { ...options, resolvedPath });
+  if (lookup.fromCache && lookup.row?.rollout_path && result.status === "not_found") {
+    invalidateStateCache(codexHome);
+    lookup = await lookupStateThread(codexHome, threadId, {
+      bypassCache: options.bypassCache,
+      forceRefresh: true,
+    });
+    const refreshedPath = lookup.row?.rollout_path
+      ? await resolveSessionPath(codexHome, lookup.row.rollout_path)
+      : null;
+    result = await readSession(codexHome, threadId, lookup.row, { ...options, resolvedPath: refreshedPath });
+  }
+
+  return { row: lookup.row, result };
+}
+
 async function readConversation(codexHome, threadId, options) {
   try {
-    const row = await lookupStateThread(codexHome, threadId);
-    const own = await readSession(codexHome, threadId, row, options);
+    const { row, result: own } = await readConversationForThread(codexHome, threadId, options);
 
     const parentId = row?.attached_thread_parent_id?.toLowerCase();
     if (
@@ -441,8 +779,7 @@ async function readConversation(codexHome, threadId, options) {
       return own;
     }
 
-    const parentRow = await lookupStateThread(codexHome, parentId);
-    const parent = await readSession(codexHome, parentId, parentRow, options);
+    const { result: parent } = await readConversationForThread(codexHome, parentId, options);
     if (parent.status === "ok") {
       return {
         ...parent,

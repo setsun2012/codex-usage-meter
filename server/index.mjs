@@ -67,17 +67,48 @@ function isValidEmptyArguments(args) {
   return Object.keys(args).length === 0;
 }
 
+function isValidRequestId(id) {
+  return typeof id === "string" || typeof id === "number";
+}
+
 export function createMcpHandler({
   version = SERVER_VERSION,
   getUsage = conversationUsage,
   getHtml = () => loadPanelHtml(version),
 } = {}) {
   let cachedHtmlPromise = null;
+  const inFlight = new Map();
 
-  return async function handleMessage(message) {
-    const { id, method, params } = message;
-    if (id === undefined) return null;
+  function trackRequest(id) {
+    const token = { cancelled: false };
+    let tokens = inFlight.get(id);
+    if (!tokens) {
+      tokens = new Set();
+      inFlight.set(id, tokens);
+    }
+    tokens.add(token);
+    return token;
+  }
 
+  function releaseRequest(id, token) {
+    const tokens = inFlight.get(id);
+    if (!tokens) return;
+    tokens.delete(token);
+    if (tokens.size === 0) {
+      inFlight.delete(id);
+    }
+  }
+
+  function cancelRequest(requestId) {
+    if (!isValidRequestId(requestId)) return;
+    const tokens = inFlight.get(requestId);
+    if (!tokens) return;
+    for (const token of tokens) {
+      token.cancelled = true;
+    }
+  }
+
+  async function dispatchRequest(id, method, params) {
     switch (method) {
       case "initialize":
         return {
@@ -179,21 +210,44 @@ export function createMcpHandler({
       default:
         return { id, error: { code: -32601, message: "Method not found" } };
     }
+  }
+
+  return async function handleMessage(message) {
+    const { id, method, params } = message;
+    if (id === undefined) {
+      if (method === "notifications/cancelled") {
+        cancelRequest(params?.requestId);
+      }
+      return null;
+    }
+
+    const token = isValidRequestId(id) ? trackRequest(id) : null;
+    try {
+      const response = await dispatchRequest(id, method, params);
+      if (token?.cancelled) return null;
+      return response;
+    } catch (error) {
+      if (token?.cancelled) return null;
+      throw error;
+    } finally {
+      if (token) releaseRequest(id, token);
+    }
   };
 }
 
 export function startStdioServer(options = {}) {
-  const handle = createMcpHandler(options);
+  const { input = process.stdin, output = process.stdout, ...handlerOptions } = options;
+  const handle = createMcpHandler(handlerOptions);
 
   function send(payload) {
-    process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...payload })}\n`);
+    output.write(`${JSON.stringify({ jsonrpc: "2.0", ...payload })}\n`);
   }
 
   function failure(id, code, message) {
     send({ id, error: { code, message } });
   }
 
-  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  const rl = createInterface({ input, crlfDelay: Infinity });
   rl.on("line", line => {
     if (!line.trim()) return;
     let message;

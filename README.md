@@ -24,7 +24,7 @@
 ## 运行环境与依赖说明
 
 - **`./runtime/node.exe`**：`mcp.json` 通过 `./runtime/node.exe --disable-warning=ExperimentalWarning ${PLUGIN_ROOT}/server/index.mjs` 启动本地 MCP 服务。该可执行文件由原 Codex 插件宿主/安装包提供，不包含在本仓库内；替换插件文件时请**务必保留原目录的 `runtime/`**。
-- **Node 版本要求**：需 Node.js `>= 22.13`（或支持 `node:sqlite` 的 `>= 22.5` 版本，本机原插件内置 `v22.23.5`）。
+- **Node 版本要求**：需 Node.js `>= 22.12.0`（`node:sqlite` 的 `{ readOnly: true }` 选项要求，本机原插件内置 `v22.23.5`）。
 - **日志目录变量**：默认读取 `~/.codex`；若设置了环境变量 `CODEX_HOME`，则优先使用 `$CODEX_HOME`。
-- **离线预览界面**：可直接用浏览器双击打开 `ui/preview.html` 切换 10 种样本状态、宽度（260–420px）与浅色/深色主题。
+- **离线预览界面**：可直接用浏览器双击打开 `ui/preview.html` 切换 11 种样本状态、宽度（260–420px）与浅色/深色主题。
 - **运行测试**：在仓库根目录执行 `node --test`（零外部依赖，仅使用 Node 内置测试框架）。

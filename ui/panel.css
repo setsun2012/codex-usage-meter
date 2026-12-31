@@ -125,6 +125,57 @@ body {
   color: var(--panel-text);
 }
 
+/* Sleep mode subtle trigger */
+.sleep-banner {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  border: 1px dashed var(--panel-border);
+  background: var(--panel-card-bg);
+  color: var(--panel-text-secondary);
+  font-family: inherit;
+  font-size: 11.5px;
+  line-height: 1.4;
+  text-align: center;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+}
+
+.sleep-banner:hover {
+  border-color: var(--panel-accent);
+  background: var(--panel-inset-bg);
+  color: var(--panel-text);
+}
+
+.sleep-banner:focus-visible {
+  outline: 2px solid var(--panel-accent);
+  outline-offset: 2px;
+}
+
+.sleep-dot {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--panel-text-tertiary);
+}
+
+.sleep-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sleep-banner {
+    transition: none;
+  }
+}
+
 .notice-icon {
   flex: 0 0 auto;
   width: 16px;
@@ -743,6 +794,11 @@ body {
 @container panel (max-width: 295px) {
   .usage-panel {
     padding: 10px;
+  }
+
+  .sleep-banner {
+    padding: 5px 8px;
+    font-size: 11px;
   }
 
   .card {
