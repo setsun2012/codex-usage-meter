@@ -1,0 +1,685 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { cp, mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  ConversationMetrics,
+  computeCacheMetrics,
+  computeTps,
+  mergeIntervalDuration,
+} from "../server/usage/metrics.mjs";
+import {
+  clearSessionCache,
+  conversationUsage,
+  readRolloutFile,
+} from "../server/usage/sessions.mjs";
+import {
+  RESOURCE_URI,
+  TOOL_NAME,
+  createMcpHandler,
+} from "../server/index.mjs";
+
+const REPO_ROOT = fileURLToPath(new URL("../", import.meta.url));
+const FIXTURE_PATH = join(REPO_ROOT, "fixtures", "sample-rollout.jsonl");
+const SAMPLE_THREAD_ID = "00000000-0000-4000-8000-000000000001";
+
+test("fixture replay matches verified dual-metric numbers and cache rates", async () => {
+  const raw = await readFile(FIXTURE_PATH, "utf8");
+  const records = raw
+    .trim()
+    .split(/\r?\n/)
+    .map(line => JSON.parse(line));
+
+  // Verify fixture includes >= 27 zero-duration Reasoning/AgentMessage items and all 4 non-model wait types
+  const zeroDistractions = records.filter(
+    r =>
+      r.type === "event_msg" &&
+      r.payload?.type === "item_completed" &&
+      (r.payload.item?.type === "Reasoning" || r.payload.item?.type === "AgentMessage") &&
+      r.payload.started_at_ms === r.payload.completed_at_ms,
+  );
+  assert.ok(zeroDistractions.length >= 27, `Expected >= 27 zero-duration distractions, got ${zeroDistractions.length}`);
+
+  const nonModelTypes = new Set(
+    records
+      .filter(r => r.type === "event_msg" && r.payload?.type === "item_completed")
+      .map(r => r.payload.item?.type),
+  );
+  for (const requiredType of ["CommandExecution", "ContextCompaction", "FileChange", "ImageView"]) {
+    assert.ok(nonModelTypes.has(requiredType), `Fixture missing non-model item type ${requiredType}`);
+  }
+
+  // Mid-replay after Turn 1 completes
+  const metricsTurn1 = new ConversationMetrics();
+  for (const rec of records.slice(0, 6)) {
+    metricsTurn1.append(rec, SAMPLE_THREAD_ID);
+  }
+  const snap1 = metricsTurn1.snapshot({ threadId: SAMPLE_THREAD_ID });
+  assert.equal(snap1.status, "ok");
+  assert.equal(snap1.turn.id, "turn-0001");
+  assert.equal(snap1.turn.outputTokens, 46794);
+  assert.equal(snap1.turn.durationMs, 2673449);
+  assert.equal(snap1.turn.ttftMs, 10414);
+  assert.equal(snap1.turn.inputTokens, 10618583);
+  assert.equal(snap1.turn.cachedInputTokens, 9233701);
+  assert.equal(snap1.turn.reasoningOutputTokens, 9321);
+  assert.equal(snap1.turn.cacheHitRate, 0.8696);
+
+  // Full streaming replay via readRolloutFile
+  const result = await readRolloutFile(FIXTURE_PATH, { threadId: SAMPLE_THREAD_ID });
+  assert.equal(result.version, "0.3.0");
+  assert.equal(result.status, "ok");
+  assert.equal(result.threadId, SAMPLE_THREAD_ID);
+  assert.equal(result.model, "gpt-5.4");
+  assert.equal(result.provider, "openai");
+
+  assert.equal(result.turn.id, "turn-0002");
+  assert.equal(result.turn.inProgress, false);
+  assert.equal(result.turn.durationMs, 3147478);
+  assert.equal(result.turn.nonModelDurationMs, 1097818);
+  assert.equal(result.turn.activeDurationMs, 2049660);
+  assert.equal(result.turn.ttftMs, 72289);
+  assert.equal(result.turn.overallTps, 20.5);
+  assert.notEqual(result.turn.overallTps, 1277.8);
+  assert.equal(result.turn.overallTpsReason, "ok");
+  assert.equal(result.turn.activeTps, 31.4);
+  assert.equal(result.turn.activeTpsReason, "ok");
+
+  assert.equal(result.turn.inputTokens, 10656105);
+  assert.equal(result.turn.cachedInputTokens, 8195442);
+  assert.equal(result.turn.cacheWriteInputTokens, 0);
+  assert.equal(result.turn.outputTokens, 64399);
+  assert.equal(result.turn.reasoningOutputTokens, 12759);
+  assert.equal(result.turn.totalTokens, 10720504);
+  assert.equal(result.turn.cacheHitRate, 0.7691);
+  assert.equal(result.turn.cacheRateNote, "本轮按 token 加权");
+
+  assert.equal(result.session.inputTokens, 21274688);
+  assert.equal(result.session.cachedInputTokens, 17429143);
+  assert.equal(result.session.cacheWriteInputTokens, 0);
+  assert.equal(result.session.outputTokens, 111193);
+  assert.equal(result.session.reasoningOutputTokens, 22080);
+  assert.equal(result.session.totalTokens, 21385881);
+  assert.equal(result.session.cacheHitRate, 0.8192);
+  assert.equal(result.session.cacheRateNote, "累计含每步重复发送的上下文");
+  assert.equal(result.session.providerStyle, "openai_inclusive");
+  assert.deepEqual(result.warnings, []);
+});
+
+test("anti-spike guards reject too_short, below_ttft, active too_short, and no_output", () => {
+  // durationMs < 1000 -> too_short
+  assert.deepEqual(computeTps(500, 999, null), { tps: null, reason: "too_short" });
+  assert.deepEqual(computeTps(500, 0, null), { tps: null, reason: "too_short" });
+
+  // durationMs < ttftMs -> below_ttft
+  assert.deepEqual(computeTps(500, 5000, 7500), { tps: null, reason: "below_ttft" });
+
+  // outputTokens null or <= 0 -> no_output
+  assert.deepEqual(computeTps(0, 5000, 1000), { tps: null, reason: "no_output" });
+  assert.deepEqual(computeTps(null, 5000, 1000), { tps: null, reason: "no_output" });
+
+  // End-to-end: durationMs < 1000
+  const mShort = new ConversationMetrics();
+  mShort.append({
+    type: "event_msg",
+    payload: { type: "task_started", turn_id: "t-short", started_at: 1767170000 },
+  }, SAMPLE_THREAD_ID);
+  mShort.append({
+    type: "token_usage_record",
+    payload: {
+      thread_id: SAMPLE_THREAD_ID,
+      turn_id: "t-short",
+      turn_token_usage: { input_tokens: 1000, cached_input_tokens: 500, output_tokens: 300, total_tokens: 1300 },
+      thread_token_usage: { input_tokens: 1000, cached_input_tokens: 500, output_tokens: 300, total_tokens: 1300 },
+    },
+  }, SAMPLE_THREAD_ID);
+  mShort.append({
+    type: "event_msg",
+    payload: { type: "task_complete", turn_id: "t-short", duration_ms: 850, time_to_first_token_ms: 200 },
+  }, SAMPLE_THREAD_ID);
+  const snapShort = mShort.snapshot({ threadId: SAMPLE_THREAD_ID });
+  assert.equal(snapShort.turn.overallTps, null);
+  assert.equal(snapShort.turn.overallTpsReason, "too_short");
+  assert.equal(snapShort.turn.activeTps, null);
+  assert.equal(snapShort.turn.activeTpsReason, "too_short");
+
+  // End-to-end: durationMs < ttftMs
+  const mBelowTtft = new ConversationMetrics();
+  mBelowTtft.append({
+    type: "event_msg",
+    payload: { type: "task_started", turn_id: "t-ttft", started_at: 1767170000 },
+  }, SAMPLE_THREAD_ID);
+  mBelowTtft.append({
+    type: "token_usage_record",
+    payload: {
+      thread_id: SAMPLE_THREAD_ID,
+      turn_id: "t-ttft",
+      turn_token_usage: { input_tokens: 1000, cached_input_tokens: 500, output_tokens: 300, total_tokens: 1300 },
+      thread_token_usage: { input_tokens: 1000, cached_input_tokens: 500, output_tokens: 300, total_tokens: 1300 },
+    },
+  }, SAMPLE_THREAD_ID);
+  mBelowTtft.append({
+    type: "event_msg",
+    payload: { type: "task_complete", turn_id: "t-ttft", duration_ms: 4000, time_to_first_token_ms: 6000 },
+  }, SAMPLE_THREAD_ID);
+  const snapTtft = mBelowTtft.snapshot({ threadId: SAMPLE_THREAD_ID });
+  assert.equal(snapTtft.turn.overallTps, null);
+  assert.equal(snapTtft.turn.overallTpsReason, "below_ttft");
+  assert.equal(snapTtft.turn.activeTps, null);
+  assert.equal(snapTtft.turn.activeTpsReason, "below_ttft");
+
+  // End-to-end: activeDurationMs < 1000 while overall durationMs >= 1000
+  const mActiveShort = new ConversationMetrics();
+  mActiveShort.append({
+    timestamp: "2025-12-31T08:33:20.000Z",
+    type: "event_msg",
+    payload: { type: "task_started", turn_id: "t-active-short", started_at: 1767170000 },
+  }, SAMPLE_THREAD_ID);
+  mActiveShort.append({
+    type: "event_msg",
+    payload: {
+      type: "item_completed",
+      turn_id: "t-active-short",
+      item: { type: "CommandExecution", id: "cmd-long" },
+      started_at_ms: 1767170000100,
+      completed_at_ms: 1767170009500,
+    },
+  }, SAMPLE_THREAD_ID);
+  mActiveShort.append({
+    type: "token_usage_record",
+    payload: {
+      thread_id: SAMPLE_THREAD_ID,
+      turn_id: "t-active-short",
+      turn_token_usage: { input_tokens: 2000, cached_input_tokens: 1000, output_tokens: 200, total_tokens: 2200 },
+      thread_token_usage: { input_tokens: 2000, cached_input_tokens: 1000, output_tokens: 200, total_tokens: 2200 },
+    },
+  }, SAMPLE_THREAD_ID);
+  mActiveShort.append({
+    timestamp: "2025-12-31T08:33:30.000Z",
+    type: "event_msg",
+    payload: { type: "task_complete", turn_id: "t-active-short", duration_ms: 10000, time_to_first_token_ms: 500 },
+  }, SAMPLE_THREAD_ID);
+  const snapActiveShort = mActiveShort.snapshot({ threadId: SAMPLE_THREAD_ID });
+  assert.equal(snapActiveShort.turn.durationMs, 10000);
+  assert.equal(snapActiveShort.turn.nonModelDurationMs, 9400);
+  assert.equal(snapActiveShort.turn.activeDurationMs, 600);
+  assert.equal(snapActiveShort.turn.overallTps, 20);
+  assert.equal(snapActiveShort.turn.overallTpsReason, "ok");
+  assert.equal(snapActiveShort.turn.activeTps, null);
+  assert.equal(snapActiveShort.turn.activeTpsReason, "too_short");
+});
+
+test("in-progress turn uses nowMs safely and missing task_started returns missing_timing", () => {
+  // In-progress with task_started and no task_complete
+  const mInProgress = new ConversationMetrics();
+  mInProgress.append({
+    type: "event_msg",
+    payload: { type: "task_started", turn_id: "t-live", started_at: 1767170000 },
+  }, SAMPLE_THREAD_ID);
+  mInProgress.append({
+    type: "event_msg",
+    payload: {
+      type: "item_completed",
+      turn_id: "t-live",
+      item: { type: "FileChange", id: "fc-live" },
+      started_at_ms: 1767170001000,
+      completed_at_ms: 1767170003000,
+    },
+  }, SAMPLE_THREAD_ID);
+  mInProgress.append({
+    type: "token_usage_record",
+    payload: {
+      thread_id: SAMPLE_THREAD_ID,
+      turn_id: "t-live",
+      turn_token_usage: { input_tokens: 5000, cached_input_tokens: 2500, output_tokens: 400, total_tokens: 5400 },
+      thread_token_usage: { input_tokens: 5000, cached_input_tokens: 2500, output_tokens: 400, total_tokens: 5400 },
+    },
+  }, SAMPLE_THREAD_ID);
+
+  const nowMs = 1767170000 * 1000 + 10000;
+  const liveSnap = mInProgress.snapshot({ threadId: SAMPLE_THREAD_ID, nowMs });
+  assert.equal(liveSnap.turn.inProgress, true);
+  assert.equal(liveSnap.turn.durationMs, 10000);
+  assert.equal(liveSnap.turn.nonModelDurationMs, 2000);
+  assert.equal(liveSnap.turn.activeDurationMs, 8000);
+  assert.equal(liveSnap.turn.overallTps, 40);
+  assert.equal(liveSnap.turn.overallTpsReason, "ok");
+  assert.equal(liveSnap.turn.activeTps, 50);
+  assert.equal(liveSnap.turn.activeTpsReason, "ok");
+
+  // Non-positive nowMs - started_at * 1000 -> missing_timing
+  const badClockSnap = mInProgress.snapshot({ threadId: SAMPLE_THREAD_ID, nowMs: 1767170000 * 1000 - 500 });
+  assert.equal(badClockSnap.turn.durationMs, null);
+  assert.equal(badClockSnap.turn.overallTps, null);
+  assert.equal(badClockSnap.turn.overallTpsReason, "missing_timing");
+  assert.equal(badClockSnap.turn.activeTps, null);
+  assert.equal(badClockSnap.turn.activeTpsReason, "missing_timing");
+
+  // Missing task_started AND missing task_complete -> missing_timing
+  const mNoStart = new ConversationMetrics();
+  mNoStart.append({
+    type: "token_usage_record",
+    payload: {
+      thread_id: SAMPLE_THREAD_ID,
+      turn_id: "t-orphan",
+      turn_token_usage: { input_tokens: 3000, cached_input_tokens: 1500, output_tokens: 300, total_tokens: 3300 },
+      thread_token_usage: { input_tokens: 3000, cached_input_tokens: 1500, output_tokens: 300, total_tokens: 3300 },
+    },
+  }, SAMPLE_THREAD_ID);
+  const noStartSnap = mNoStart.snapshot({ threadId: SAMPLE_THREAD_ID, nowMs });
+  assert.equal(noStartSnap.turn.durationMs, null);
+  assert.equal(noStartSnap.turn.overallTps, null);
+  assert.equal(noStartSnap.turn.overallTpsReason, "missing_timing");
+  assert.equal(noStartSnap.turn.activeTps, null);
+  assert.equal(noStartSnap.turn.activeTpsReason, "missing_timing");
+});
+
+test("Anthropic additive cache_write_input_tokens and invalid cache counters are handled safely", () => {
+  // Anthropic style: cache_write_input_tokens > 0 and cached > input
+  const mAnthropic = new ConversationMetrics();
+  mAnthropic.append({
+    type: "session_meta",
+    payload: { id: SAMPLE_THREAD_ID, model_provider: "anthropic" },
+  }, SAMPLE_THREAD_ID);
+  mAnthropic.append({
+    type: "event_msg",
+    payload: { type: "task_started", turn_id: "t-anth", started_at: 1767170000 },
+  }, SAMPLE_THREAD_ID);
+  mAnthropic.append({
+    type: "token_usage_record",
+    payload: {
+      thread_id: SAMPLE_THREAD_ID,
+      turn_id: "t-anth",
+      model: "claude-sonnet-4-6",
+      turn_token_usage: {
+        input_tokens: 1000,
+        cached_input_tokens: 8000,
+        cache_write_input_tokens: 1000,
+        output_tokens: 500,
+        reasoning_output_tokens: 120,
+        total_tokens: 10500,
+      },
+      thread_token_usage: {
+        input_tokens: 2000,
+        cached_input_tokens: 16000,
+        cache_write_input_tokens: 2000,
+        output_tokens: 1000,
+        reasoning_output_tokens: 240,
+        total_tokens: 21000,
+      },
+    },
+  }, SAMPLE_THREAD_ID);
+  mAnthropic.append({
+    type: "event_msg",
+    payload: { type: "task_complete", turn_id: "t-anth", duration_ms: 10000, time_to_first_token_ms: 1000 },
+  }, SAMPLE_THREAD_ID);
+
+  const snap = mAnthropic.snapshot({ threadId: SAMPLE_THREAD_ID });
+  assert.equal(snap.session.providerStyle, "anthropic_additive");
+  assert.equal(snap.turn.cacheWriteInputTokens, 1000);
+  assert.equal(snap.turn.cacheHitRate, 0.8); // 8000 / (1000 + 8000 + 1000)
+  assert.equal(snap.session.cacheHitRate, 0.8); // 16000 / (2000 + 16000 + 2000)
+  assert.ok(snap.turn.cacheHitRate >= 0 && snap.turn.cacheHitRate <= 1);
+  assert.deepEqual(snap.warnings, []);
+
+  // Even without provider hint, cache_write_input_tokens > 0 && cached > input is classified as anthropic_additive
+  const inferred = computeCacheMetrics({
+    inputTokens: 1500,
+    cachedInputTokens: 6000,
+    cacheWriteInputTokens: 500,
+    outputTokens: 200,
+    totalTokens: null,
+    invalidCache: false,
+  });
+  assert.equal(inferred.providerStyle, "anthropic_additive");
+  assert.equal(inferred.cacheHitRate, 0.75); // 6000 / (1500 + 6000 + 500)
+  assert.equal(inferred.warning, null);
+
+  // Anomalous cached > input with cache_write === 0 and unknown provider -> null + Chinese warning
+  const anomalous = computeCacheMetrics({
+    inputTokens: 1000,
+    cachedInputTokens: 5000,
+    cacheWriteInputTokens: 0,
+    outputTokens: 200,
+    totalTokens: null,
+    invalidCache: false,
+  });
+  assert.equal(anomalous.cacheHitRate, null);
+  assert.equal(anomalous.providerStyle, "unknown");
+  assert.ok(typeof anomalous.warning === "string" && anomalous.warning.length > 0);
+
+  // Invalid negative cache counter -> null + Chinese warning
+  const invalidMetrics = new ConversationMetrics();
+  invalidMetrics.append({
+    type: "token_usage_record",
+    payload: {
+      thread_id: SAMPLE_THREAD_ID,
+      turn_id: "t-bad",
+      turn_token_usage: { input_tokens: 1000, cached_input_tokens: -5, cache_write_input_tokens: 0, output_tokens: 100 },
+      thread_token_usage: { input_tokens: 1000, cached_input_tokens: -5, cache_write_input_tokens: 0, output_tokens: 100 },
+    },
+  }, SAMPLE_THREAD_ID);
+  const invalidSnap = invalidMetrics.snapshot({ threadId: SAMPLE_THREAD_ID });
+  assert.equal(invalidSnap.turn.cacheHitRate, null);
+  assert.equal(invalidSnap.session.cacheHitRate, null);
+  assert.ok(invalidSnap.warnings.length > 0);
+});
+
+test("interval union clips to turn bounds and merges overlapping intervals", () => {
+  const unionMs = mergeIntervalDuration(
+    [
+      [900, 1200],  // clipped to [1000, 1200] -> 200
+      [1100, 1500], // merges with above -> [1000, 1500] -> 500
+      [2000, 2000], // zero-length ignored
+      [2500, 2400], // negative ignored
+      [2800, 3500], // clipped to [2800, 3000] -> 200
+    ],
+    1000,
+    3000,
+  );
+  assert.equal(unionMs, 700);
+});
+
+test("sessions.mjs resolves state_5.sqlite and falls back to thread_history_1.sqlite safely", async () => {
+  clearSessionCache();
+  const tempHome = await mkdtemp(join(tmpdir(), "codex-usage-meter-test-"));
+  try {
+    const sessionsDir = join(tempHome, "sessions", "2025", "12", "31");
+    await mkdir(sessionsDir, { recursive: true });
+    const rolloutRel = join("sessions", "2025", "12", "31", "rollout-sample.jsonl");
+    const rolloutAbs = join(tempHome, rolloutRel);
+    await cp(FIXTURE_PATH, rolloutAbs);
+
+    // Build minimal read-only test state_5.sqlite
+    const stateDb = new DatabaseSync(join(tempHome, "state_5.sqlite"));
+    stateDb.exec(`
+      CREATE TABLE threads (
+        id TEXT PRIMARY KEY,
+        rollout_path TEXT NOT NULL,
+        model TEXT,
+        model_provider TEXT,
+        attached_thread_parent_id TEXT
+      );
+    `);
+    stateDb
+      .prepare("INSERT INTO threads (id, rollout_path, model, model_provider) VALUES (?, ?, ?, ?)")
+      .run(SAMPLE_THREAD_ID, rolloutRel, "gpt-5.4", "openai");
+
+    // Second thread whose rollout is missing task_started/task_complete, backed up by thread_history_1.sqlite
+    const fallbackThreadId = "00000000-0000-4000-8000-000000000002";
+    const fallbackRel = join("sessions", "2025", "12", "31", "rollout-fallback.jsonl");
+    await writeFile(
+      join(tempHome, fallbackRel),
+      [
+        JSON.stringify({
+          timestamp: "2025-12-31T10:00:00.000Z",
+          type: "session_meta",
+          payload: { id: fallbackThreadId, model_provider: "openai" },
+        }),
+        JSON.stringify({
+          timestamp: "2025-12-31T10:01:00.000Z",
+          type: "token_usage_record",
+          payload: {
+            thread_id: fallbackThreadId,
+            turn_id: "turn-hist-1",
+            model: "gpt-5.4",
+            turn_token_usage: { input_tokens: 10000, cached_input_tokens: 8000, cache_write_input_tokens: 0, output_tokens: 1000, reasoning_output_tokens: 200, total_tokens: 11000 },
+            thread_token_usage: { input_tokens: 10000, cached_input_tokens: 8000, cache_write_input_tokens: 0, output_tokens: 1000, reasoning_output_tokens: 200, total_tokens: 11000 },
+          },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    stateDb
+      .prepare("INSERT INTO threads (id, rollout_path, model, model_provider) VALUES (?, ?, ?, ?)")
+      .run(fallbackThreadId, fallbackRel, "gpt-5.4", "openai");
+    stateDb.close();
+
+    const historyDb = new DatabaseSync(join(tempHome, "thread_history_1.sqlite"));
+    historyDb.exec(`
+      CREATE TABLE thread_turns (
+        thread_id TEXT NOT NULL,
+        turn_id TEXT NOT NULL,
+        rollout_ordinal INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        started_at INTEGER,
+        completed_at INTEGER,
+        duration_ms INTEGER
+      );
+      CREATE TABLE thread_items (
+        thread_id TEXT NOT NULL,
+        turn_id TEXT NOT NULL,
+        item_id TEXT NOT NULL,
+        item_type TEXT NOT NULL,
+        started_at_ms INTEGER,
+        completed_at_ms INTEGER
+      );
+    `);
+    historyDb
+      .prepare("INSERT INTO thread_turns VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(fallbackThreadId, "turn-hist-1", 1, "completed", 1767175200, 1767175250, 50000);
+    historyDb
+      .prepare("INSERT INTO thread_items VALUES (?, ?, ?, ?, ?, ?)")
+      .run(fallbackThreadId, "turn-hist-1", "item-cmd-1", "commandExecution", 1767175210000, 1767175220000);
+    historyDb.close();
+
+    // Verify normal lookup
+    const usage = await conversationUsage(SAMPLE_THREAD_ID, { codexHome: tempHome });
+    assert.equal(usage.status, "ok");
+    assert.equal(usage.turn.overallTps, 20.5);
+    assert.equal(usage.turn.activeTps, 31.4);
+
+    // Verify thread_history_1.sqlite fallback timing + non-model items
+    const fallbackUsage = await conversationUsage(fallbackThreadId, { codexHome: tempHome });
+    assert.equal(fallbackUsage.status, "ok");
+    assert.equal(fallbackUsage.turn.durationMs, 50000);
+    assert.equal(fallbackUsage.turn.nonModelDurationMs, 10000);
+    assert.equal(fallbackUsage.turn.activeDurationMs, 40000);
+    assert.equal(fallbackUsage.turn.overallTps, 20);
+    assert.equal(fallbackUsage.turn.activeTps, 25);
+    assert.ok(fallbackUsage.warnings.some(w => w.includes("thread_history_1.sqlite")));
+
+    // Verify invalid / missing thread handling
+    const noThread = await conversationUsage(null, { codexHome: tempHome });
+    assert.equal(noThread.status, "no_thread");
+
+    const notFound = await conversationUsage("00000000-0000-4000-8000-000000000099", { codexHome: tempHome });
+    assert.equal(notFound.status, "not_found");
+
+    // Verify path traversal outside sessions/archived_sessions is rejected
+    const outsidePath = join(tempHome, "outside.jsonl");
+    await cp(FIXTURE_PATH, outsidePath);
+    const traversalId = "00000000-0000-4000-8000-000000000003";
+    const stateDb2 = new DatabaseSync(join(tempHome, "state_5.sqlite"));
+    stateDb2
+      .prepare("INSERT INTO threads (id, rollout_path, model, model_provider) VALUES (?, ?, ?, ?)")
+      .run(traversalId, "outside.jsonl", "gpt-5.4", "openai");
+    stateDb2.close();
+    const blocked = await conversationUsage(traversalId, { codexHome: tempHome });
+    assert.equal(blocked.status, "not_found");
+  } finally {
+    await rm(tempHome, { recursive: true, force: true });
+  }
+});
+
+test("MCP stdio child process handles initialize, resources/read, and tools/call end-to-end", async () => {
+  const tempHome = await mkdtemp(join(tmpdir(), "codex-usage-meter-stdio-"));
+  try {
+    const sessionsDir = join(tempHome, "sessions", "2025", "12", "31");
+    await mkdir(sessionsDir, { recursive: true });
+    const rolloutRel = join("sessions", "2025", "12", "31", "rollout-sample.jsonl");
+    await cp(FIXTURE_PATH, join(tempHome, rolloutRel));
+
+    const stateDb = new DatabaseSync(join(tempHome, "state_5.sqlite"));
+    stateDb.exec(`
+      CREATE TABLE threads (
+        id TEXT PRIMARY KEY,
+        rollout_path TEXT NOT NULL,
+        model TEXT,
+        model_provider TEXT
+      );
+    `);
+    stateDb
+      .prepare("INSERT INTO threads (id, rollout_path, model, model_provider) VALUES (?, ?, ?, ?)")
+      .run(SAMPLE_THREAD_ID, rolloutRel, "gpt-5.4", "openai");
+    stateDb.close();
+
+    const child = spawn(
+      process.execPath,
+      ["--disable-warning=ExperimentalWarning", join(REPO_ROOT, "server", "index.mjs")],
+      {
+        env: { ...process.env, CODEX_HOME: tempHome },
+        stdio: ["pipe", "pipe", "pipe"],
+      },
+    );
+
+    const requests = [
+      { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25" } },
+      { jsonrpc: "2.0", method: "notifications/initialized" },
+      { jsonrpc: "2.0", id: 2, method: "resources/read", params: { uri: RESOURCE_URI } },
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: TOOL_NAME,
+          arguments: {},
+          _meta: { thread_id: SAMPLE_THREAD_ID },
+        },
+      },
+    ];
+
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", chunk => {
+      stdout += chunk.toString("utf8");
+    });
+    child.stderr.on("data", chunk => {
+      stderr += chunk.toString("utf8");
+    });
+
+    for (const req of requests) {
+      child.stdin.write(`${JSON.stringify(req)}\n`);
+    }
+    child.stdin.end();
+
+    const exitCode = await new Promise((resolveExit, rejectExit) => {
+      child.on("error", rejectExit);
+      child.on("close", resolveExit);
+    });
+
+    assert.equal(exitCode, 0, `Server exited with ${exitCode}: ${stderr}`);
+    const responses = stdout
+      .trim()
+      .split(/\r?\n/)
+      .map(line => JSON.parse(line));
+    assert.equal(responses.length, 3);
+    assert.equal(responses[0].result.serverInfo.version, "0.3.0");
+    assert.equal(responses[1].result.contents[0].uri, RESOURCE_URI);
+    assert.equal(responses[2].result.structuredContent.status, "ok");
+    assert.equal(responses[2].result.structuredContent.turn.overallTps, 20.5);
+    assert.equal(responses[2].result.structuredContent.turn.activeTps, 31.4);
+    assert.deepEqual(
+      JSON.parse(responses[2].result.content[0].text),
+      responses[2].result.structuredContent,
+    );
+  } finally {
+    await rm(tempHome, { recursive: true, force: true });
+  }
+});
+
+test("MCP server registers conversation_usage, UI resource, and returns structuredContent + text JSON", async () => {
+  const sampleResult = await readRolloutFile(FIXTURE_PATH, { threadId: SAMPLE_THREAD_ID });
+  const handle = createMcpHandler({
+    getUsage: async threadId => {
+      assert.equal(threadId, SAMPLE_THREAD_ID);
+      return sampleResult;
+    },
+  });
+
+  const initRes = await handle({ id: 1, method: "initialize", params: { protocolVersion: "2025-11-25" } });
+  assert.equal(initRes.result.serverInfo.name, "codex-usage-panel");
+  assert.equal(initRes.result.serverInfo.title, "模型用量");
+  assert.equal(initRes.result.serverInfo.version, "0.3.0");
+
+  const toolsRes = await handle({ id: 2, method: "tools/list", params: {} });
+  assert.equal(toolsRes.result.tools.length, 1);
+  assert.equal(toolsRes.result.tools[0].name, TOOL_NAME);
+  assert.equal(toolsRes.result.tools[0]._meta.ui.resourceUri, RESOURCE_URI);
+
+  const resList = await handle({ id: 3, method: "resources/list", params: {} });
+  assert.equal(resList.result.resources[0].uri, RESOURCE_URI);
+
+  const resRead = await handle({ id: 4, method: "resources/read", params: { uri: RESOURCE_URI } });
+  assert.equal(resRead.result.contents[0].uri, RESOURCE_URI);
+  assert.ok(resRead.result.contents[0].text.includes("<!doctype html>"));
+
+  const callRes = await handle({
+    id: 5,
+    method: "tools/call",
+    params: {
+      name: TOOL_NAME,
+      arguments: {},
+      _meta: { thread_id: SAMPLE_THREAD_ID },
+    },
+  });
+  assert.deepEqual(callRes.result.structuredContent, sampleResult);
+  assert.equal(callRes.result.content.length, 1);
+  assert.equal(callRes.result.content[0].type, "text");
+  assert.deepEqual(JSON.parse(callRes.result.content[0].text), sampleResult);
+});
+
+test("security audit: server/ has no network calls and fixture has no sensitive data", async () => {
+  async function collectFiles(dir) {
+    const entries = await readdir(dir, { withFileTypes: true });
+    const files = [];
+    for (const entry of entries) {
+      const fullPath = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        files.push(...(await collectFiles(fullPath)));
+      } else {
+        files.push(fullPath);
+      }
+    }
+    return files;
+  }
+
+  const forbiddenNetworkPatterns = [
+    "fetch(",
+    "node:http",
+    "node:https",
+    "node:net",
+    "node:tls",
+    "from \"http\"",
+    "from 'http'",
+    "from \"https\"",
+    "from 'https'",
+    "from \"net\"",
+    "from 'net'",
+    "from \"tls\"",
+    "from 'tls'",
+  ];
+
+  const serverFiles = await collectFiles(join(REPO_ROOT, "server"));
+  assert.ok(serverFiles.length >= 3);
+  for (const filePath of serverFiles) {
+    const source = await readFile(filePath, "utf8");
+    for (const pattern of forbiddenNetworkPatterns) {
+      assert.equal(
+        source.includes(pattern),
+        false,
+        `Forbidden network keyword "${pattern}" found in ${filePath}`,
+      );
+    }
+  }
+
+  const fixtureText = await readFile(FIXTURE_PATH, "utf8");
+  assert.equal(/[A-Za-z]:\\Users\\/i.test(fixtureText), false, "Fixture must not contain Windows user profile paths");
+  assert.equal(/\/Users\/[^/]+\//i.test(fixtureText), false, "Fixture must not contain macOS user profile paths");
+  assert.equal(/sk-[A-Za-z0-9]{16,}/.test(fixtureText), false, "Fixture must not contain API keys");
+});

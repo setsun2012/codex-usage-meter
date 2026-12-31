@@ -1,0 +1,15 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "codex-usage-panel",
+  "version": "0.3.0",
+  "description": "在 Codex 对话右侧显示本轮双口径输出速度、推理 token、会话累计用量和缓存命中率。",
+  "extensions": {
+    "com.openai": {
+      "requires_local_executor": true,
+      "interface": {
+        "displayName": "模型用量",
+        "shortDescription": "本轮双口径输出速度、累计 token 和缓存命中率"
+      }
+    }
+  }
+}
