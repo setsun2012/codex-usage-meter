@@ -1,6 +1,6 @@
 (() => {
   const RAW_PANEL_VERSION = "__PANEL_VERSION__";
-  const PANEL_VERSION = /^__.*__$/.test(RAW_PANEL_VERSION) ? "0.3.0" : RAW_PANEL_VERSION;
+  const PANEL_VERSION = /^__.*__$/.test(RAW_PANEL_VERSION) ? "0.4.0" : RAW_PANEL_VERSION;
   const POLL_INTERVAL_MS = 2000;
   const REQUEST_TIMEOUT_MS = 10000;
 
@@ -49,6 +49,11 @@
   let refreshing = false;
   let targetOrigin = "*";
   let hasRenderedOk = false;
+  let lastModelsThreadKey;
+  let modelsUserToggled = false;
+  let modelsAutoExpanded = false;
+  let expectedProgrammaticModelsOpen = null;
+  let lastModelsSignature = "";
 
   const el = id => document.getElementById(id);
 
@@ -230,23 +235,36 @@
     if (valueEl) valueEl.textContent = show ? formatInt(value) : "—";
   }
 
+  function formatCachedSubNote(cachedTokens, providerStyle) {
+    if (providerStyle === "anthropic_additive") {
+      return isFiniteNumber(cachedTokens) && cachedTokens > 0
+        ? `不含缓存 · 另计缓存读取 ${formatInt(cachedTokens)}`
+        : "不含缓存（独立计入缓存读取/写入）";
+    }
+    if (isFiniteNumber(cachedTokens) && cachedTokens > 0) {
+      return `含缓存读取 ${formatInt(cachedTokens)}`;
+    }
+    return "";
+  }
+
+  function computeTotalTokens(data) {
+    if (isFiniteNumber(data.totalTokens)) return data.totalTokens;
+    if (isFiniteNumber(data.inputTokens) && isFiniteNumber(data.outputTokens)) {
+      const isAdditive = data.providerStyle === "anthropic_additive";
+      return data.inputTokens
+        + (isAdditive && isFiniteNumber(data.cachedInputTokens) ? data.cachedInputTokens : 0)
+        + (isAdditive && isFiniteNumber(data.cacheWriteInputTokens) ? data.cacheWriteInputTokens : 0)
+        + data.outputTokens;
+    }
+    return null;
+  }
+
   function renderCachedSubNote(noteId, cachedTokens, providerStyle) {
     const noteEl = el(noteId);
     if (!noteEl) return;
-    if (providerStyle === "anthropic_additive") {
-      noteEl.textContent = isFiniteNumber(cachedTokens) && cachedTokens > 0
-        ? `不含缓存 · 另计缓存读取 ${formatInt(cachedTokens)}`
-        : "不含缓存（独立计入缓存读取/写入）";
-      noteEl.hidden = false;
-      return;
-    }
-    if (isFiniteNumber(cachedTokens) && cachedTokens > 0) {
-      noteEl.textContent = `含缓存读取 ${formatInt(cachedTokens)}`;
-      noteEl.hidden = false;
-    } else {
-      noteEl.textContent = "";
-      noteEl.hidden = true;
-    }
+    const text = formatCachedSubNote(cachedTokens, providerStyle);
+    noteEl.textContent = text;
+    noteEl.hidden = !text;
   }
 
   function renderFooter(payload) {
@@ -357,14 +375,7 @@
       }
     }
 
-    const computedTotal = isFiniteNumber(data.totalTokens)
-      ? data.totalTokens
-      : (isFiniteNumber(data.inputTokens) && isFiniteNumber(data.outputTokens)
-        ? data.inputTokens
-          + (isAdditive && isFiniteNumber(data.cachedInputTokens) ? data.cachedInputTokens : 0)
-          + (isAdditive && isFiniteNumber(data.cacheWriteInputTokens) ? data.cacheWriteInputTokens : 0)
-          + data.outputTokens
-        : null);
+    const computedTotal = computeTotalTokens(data);
 
     const totalEl = el("session-total");
     const totalUnitEl = el("session-total-unit");
@@ -396,10 +407,239 @@
     renderCacheWriteRow("session-cache-write-row", "session-cache-write", data.cacheWriteInputTokens);
   }
 
+  function setModelsDetailsOpen(detailsEl, nextOpen) {
+    if (!detailsEl || detailsEl.open === nextOpen) return;
+    expectedProgrammaticModelsOpen = nextOpen;
+    detailsEl.open = nextOpen;
+  }
+
+  function resetModelsSection() {
+    lastModelsThreadKey = undefined;
+    modelsUserToggled = false;
+    modelsAutoExpanded = false;
+    lastModelsSignature = "";
+    const section = el("models-section");
+    const listEl = el("models-list");
+    if (section) {
+      section.hidden = true;
+      setModelsDetailsOpen(section, false);
+    }
+    if (listEl) listEl.textContent = "";
+  }
+
+  function createMetricRow(labelText, valueText, subText) {
+    const row = document.createElement("div");
+    row.className = "metric-row";
+
+    const dt = document.createElement("dt");
+    dt.className = "metric-term";
+
+    const label = document.createElement("span");
+    label.className = "metric-label";
+    label.textContent = labelText;
+    dt.appendChild(label);
+
+    if (subText) {
+      const sub = document.createElement("span");
+      sub.className = "metric-sub";
+      sub.textContent = subText;
+      dt.appendChild(sub);
+    }
+
+    const dd = document.createElement("dd");
+    dd.className = "metric-value";
+    dd.textContent = valueText;
+
+    row.appendChild(dt);
+    row.appendChild(dd);
+    return row;
+  }
+
+  function buildModelCard(item) {
+    const article = document.createElement("article");
+    article.className = "model-item";
+
+    const modelName = typeof item.model === "string" && item.model.trim()
+      ? item.model.trim()
+      : "未知模型";
+    const providerName = typeof item.provider === "string" ? item.provider.trim() : "";
+
+    const header = document.createElement("div");
+    header.className = "model-item-header";
+
+    const identity = document.createElement("div");
+    identity.className = "model-item-identity";
+
+    const nameEl = document.createElement("span");
+    nameEl.className = "model-item-name";
+    nameEl.textContent = modelName;
+    nameEl.title = modelName;
+    identity.appendChild(nameEl);
+
+    if (item.isCurrent === true) {
+      const currentBadge = document.createElement("span");
+      currentBadge.className = "model-current-badge";
+      currentBadge.textContent = "当前";
+      identity.appendChild(currentBadge);
+    }
+
+    const reqEl = document.createElement("span");
+    reqEl.className = "model-item-requests";
+    reqEl.textContent = isFiniteNumber(item.requests) && item.requests >= 0
+      ? `${formatInt(item.requests)} 次`
+      : "—";
+
+    header.appendChild(identity);
+    header.appendChild(reqEl);
+    article.appendChild(header);
+
+    if (providerName) {
+      const providerEl = document.createElement("div");
+      providerEl.className = "model-item-provider";
+      providerEl.textContent = providerName;
+      providerEl.title = providerName;
+      article.appendChild(providerEl);
+    }
+
+    const summaryGrid = document.createElement("div");
+    summaryGrid.className = "model-summary-grid";
+
+    const totalStat = document.createElement("div");
+    totalStat.className = "model-stat";
+
+    const totalLabel = document.createElement("span");
+    totalLabel.className = "model-stat-label";
+    totalLabel.textContent = "累计处理量";
+
+    const totalValRow = document.createElement("div");
+    totalValRow.className = "model-stat-value-row";
+
+    const computedTotal = computeTotalTokens(item);
+    const hasTotal = isFiniteNumber(computedTotal) && computedTotal >= 0;
+
+    const totalVal = document.createElement("span");
+    totalVal.className = "model-stat-value";
+    totalVal.textContent = hasTotal ? formatInt(computedTotal) : "—";
+    totalValRow.appendChild(totalVal);
+
+    if (hasTotal) {
+      const totalUnit = document.createElement("span");
+      totalUnit.className = "model-stat-unit";
+      totalUnit.textContent = "tok";
+      totalValRow.appendChild(totalUnit);
+    }
+
+    totalStat.appendChild(totalLabel);
+    totalStat.appendChild(totalValRow);
+    summaryGrid.appendChild(totalStat);
+
+    const rateStat = document.createElement("div");
+    rateStat.className = "model-stat";
+
+    const rateLabel = document.createElement("span");
+    rateLabel.className = "model-stat-label";
+    rateLabel.textContent = "缓存命中率";
+
+    const rateFormatted = formatRate(item.cacheHitRate);
+    const rateVal = document.createElement("span");
+    rateVal.className = "model-stat-value";
+    rateVal.textContent = rateFormatted ? rateFormatted.text : "—";
+
+    const meterTrack = document.createElement("div");
+    meterTrack.className = "meter-track model-meter-track";
+    meterTrack.setAttribute("aria-hidden", "true");
+
+    const meterFill = document.createElement("div");
+    meterFill.className = "meter-fill";
+    meterFill.style.width = rateFormatted ? rateFormatted.widthPct : "0%";
+    meterTrack.appendChild(meterFill);
+
+    rateStat.appendChild(rateLabel);
+    rateStat.appendChild(rateVal);
+    rateStat.appendChild(meterTrack);
+    summaryGrid.appendChild(rateStat);
+
+    article.appendChild(summaryGrid);
+
+    const metricsList = document.createElement("dl");
+    metricsList.className = "metrics-list model-metrics-list";
+
+    const inputSub = formatCachedSubNote(item.cachedInputTokens, item.providerStyle);
+    metricsList.appendChild(createMetricRow("输入", formatInt(item.inputTokens), inputSub));
+    metricsList.appendChild(createMetricRow("输出", formatInt(item.outputTokens), ""));
+    metricsList.appendChild(createMetricRow("推理 token", formatInt(item.reasoningOutputTokens), ""));
+
+    if (isFiniteNumber(item.cacheWriteInputTokens) && item.cacheWriteInputTokens > 0) {
+      metricsList.appendChild(
+        createMetricRow("缓存写入", formatInt(item.cacheWriteInputTokens), "新写入缓存"),
+      );
+    }
+
+    article.appendChild(metricsList);
+    return article;
+  }
+
+  function renderModels(models, threadId) {
+    const section = el("models-section");
+    const countEl = el("models-count");
+    const listEl = el("models-list");
+    if (!section || !countEl || !listEl) return;
+
+    const threadKey = typeof threadId === "string" && threadId.trim() ? threadId.trim() : null;
+    const isFirstRender = lastModelsThreadKey === undefined;
+    const threadChanged = !isFirstRender && threadKey !== lastModelsThreadKey;
+    if (threadChanged) {
+      modelsUserToggled = false;
+      modelsAutoExpanded = false;
+      lastModelsSignature = "";
+    }
+    lastModelsThreadKey = threadKey;
+
+    const items = Array.isArray(models)
+      ? models.filter(item => item && typeof item === "object")
+      : [];
+
+    if (items.length === 0) {
+      section.hidden = true;
+      listEl.textContent = "";
+      lastModelsSignature = "";
+      if (threadChanged || isFirstRender) {
+        setModelsDetailsOpen(section, false);
+      }
+      return;
+    }
+
+    section.hidden = false;
+    countEl.textContent = `${intFmt.format(items.length)} 个模型`;
+
+    if (!modelsUserToggled) {
+      if (items.length > 1) {
+        if (!modelsAutoExpanded) {
+          setModelsDetailsOpen(section, true);
+          modelsAutoExpanded = true;
+        }
+      } else if (threadChanged || isFirstRender) {
+        setModelsDetailsOpen(section, false);
+      }
+    }
+
+    const signature = JSON.stringify(items);
+    if (signature === lastModelsSignature) return;
+    lastModelsSignature = signature;
+
+    const fragment = document.createDocumentFragment();
+    for (const item of items) {
+      fragment.appendChild(buildModelCard(item));
+    }
+    listEl.textContent = "";
+    listEl.appendChild(fragment);
+  }
+
   function render(result) {
     const payload = extractPayload(result);
     if (!payload) {
       hasRenderedOk = false;
+      resetModelsSection();
       renderWarnings([]);
       renderNotice("");
       renderFooter(null);
@@ -413,6 +653,7 @@
     const status = normalizeStatus(payload.status);
     if (status !== "ok") {
       hasRenderedOk = false;
+      resetModelsSection();
       renderNotice("");
       renderEmptyState(status, payload.message);
       return;
@@ -428,6 +669,7 @@
 
     renderTurn(payload.turn, payload.session?.providerStyle ?? null);
     renderSession(payload.session);
+    renderModels(payload.models, payload.threadId);
   }
 
   function applyHostContext(context) {
@@ -486,6 +728,21 @@
       refreshing = false;
       scheduleRefresh();
     }
+  }
+
+  const modelsSectionEl = el("models-section");
+  if (modelsSectionEl) {
+    modelsSectionEl.addEventListener("toggle", () => {
+      if (
+        expectedProgrammaticModelsOpen !== null
+        && modelsSectionEl.open === expectedProgrammaticModelsOpen
+      ) {
+        expectedProgrammaticModelsOpen = null;
+        return;
+      }
+      expectedProgrammaticModelsOpen = null;
+      modelsUserToggled = true;
+    });
   }
 
   window.__codexUsagePanel = {
