@@ -73,7 +73,7 @@ test("fixture replay matches verified dual-metric numbers and cache rates", asyn
 
   // Full streaming replay via readRolloutFile
   const result = await readRolloutFile(FIXTURE_PATH, { threadId: SAMPLE_THREAD_ID });
-  assert.equal(result.version, "0.4.0");
+  assert.equal(result.version, "0.4.1");
   assert.equal(result.status, "ok");
   assert.equal(result.threadId, SAMPLE_THREAD_ID);
   assert.equal(result.model, "gpt-5.4");
@@ -99,6 +99,7 @@ test("fixture replay matches verified dual-metric numbers and cache rates", asyn
   assert.equal(result.turn.totalTokens, 10720504);
   assert.equal(result.turn.cacheHitRate, 0.7691);
   assert.equal(result.turn.cacheRateNote, "本轮按 token 加权");
+  assert.equal(result.turn.providerStyle, "openai_inclusive");
 
   assert.equal(result.session.inputTokens, 21274688);
   assert.equal(result.session.cachedInputTokens, 17429143);
@@ -132,7 +133,7 @@ test("multi-model session splits per-model usage, respects thread_id filter, and
   const metrics = new ConversationMetrics();
   metrics.append({
     type: "session_meta",
-    payload: { id: SAMPLE_THREAD_ID, model_provider: "keyruo" },
+    payload: { id: SAMPLE_THREAD_ID, model_provider: "custom-relay" },
   }, SAMPLE_THREAD_ID);
 
   // Turn 1: gpt-6.3-astra (2 requests, OpenAI inclusive style)
@@ -286,17 +287,23 @@ test("multi-model session splits per-model usage, respects thread_id filter, and
   }, SAMPLE_THREAD_ID);
 
   const snap = metrics.snapshot({ threadId: SAMPLE_THREAD_ID });
-  assert.equal(snap.version, "0.4.0");
+  assert.equal(snap.version, "0.4.1");
   assert.equal(snap.status, "ok");
-  assert.equal(snap.provider, "keyruo");
+  assert.equal(snap.provider, "custom-relay");
   assert.equal(snap.model, "claude-sonnet-4");
+  assert.equal(snap.turn.providerStyle, "anthropic_additive");
+  assert.equal(snap.turn.cacheHitRate, 0.6);
+  // Mixed OpenAI (24000 / 30000) + Anthropic (3000 / (1000 + 3000 + 1000)) = 27000 / 35000 = 0.7714 (not 0.871)
+  assert.equal(snap.session.cacheHitRate, 0.7714);
+  assert.notEqual(snap.session.cacheHitRate, 0.871);
+  assert.equal(snap.session.providerStyle, "unknown");
 
   assert.equal(snap.models.length, 2);
   assert.ok(snap.models[0].totalTokens > snap.models[1].totalTokens);
 
   assert.deepEqual(snap.models[0], {
     model: "gpt-6.3-astra",
-    provider: "keyruo",
+    provider: "custom-relay",
     requests: 2,
     inputTokens: 30000,
     cachedInputTokens: 24000,
@@ -311,7 +318,7 @@ test("multi-model session splits per-model usage, respects thread_id filter, and
 
   assert.deepEqual(snap.models[1], {
     model: "claude-sonnet-4",
-    provider: "keyruo",
+    provider: "custom-relay",
     requests: 1,
     inputTokens: 1000,
     cachedInputTokens: 3000,
@@ -1065,7 +1072,7 @@ test("MCP stdio child process handles initialize, resources/read, and tools/call
       .split(/\r?\n/)
       .map(line => JSON.parse(line));
     assert.equal(responses.length, 3);
-    assert.equal(responses[0].result.serverInfo.version, "0.4.0");
+    assert.equal(responses[0].result.serverInfo.version, "0.4.1");
     assert.equal(responses[1].result.contents[0].uri, RESOURCE_URI);
     assert.equal(responses[2].result.structuredContent.status, "ok");
     assert.equal(responses[2].result.structuredContent.turn.overallTps, 20.5);
@@ -1091,7 +1098,7 @@ test("MCP server registers conversation_usage, UI resource, and returns structur
   const initRes = await handle({ id: 1, method: "initialize", params: { protocolVersion: "2025-11-25" } });
   assert.equal(initRes.result.serverInfo.name, "codex-usage-panel");
   assert.equal(initRes.result.serverInfo.title, "模型用量");
-  assert.equal(initRes.result.serverInfo.version, "0.4.0");
+  assert.equal(initRes.result.serverInfo.version, "0.4.1");
 
   const toolsRes = await handle({ id: 2, method: "tools/list", params: {} });
   assert.equal(toolsRes.result.tools.length, 1);
@@ -1161,8 +1168,8 @@ test("resources/read replaces panel.css, panel.js, and __PANEL_VERSION__ placeho
 
     const uiUrl = pathToFileURL(`${tempUi}${sep}`);
     const handle = createMcpHandler({
-      version: "0.4.0",
-      getHtml: () => loadPanelHtml("0.4.0", uiUrl),
+      version: "0.4.1",
+      getHtml: () => loadPanelHtml("0.4.1", uiUrl),
     });
 
     const readRes = await handle({ id: 1, method: "resources/read", params: { uri: RESOURCE_URI } });
@@ -1171,11 +1178,11 @@ test("resources/read replaces panel.css, panel.js, and __PANEL_VERSION__ placeho
     assert.equal(html.includes("/* panel.js */"), false);
     assert.equal(html.includes("__PANEL_VERSION__"), false);
     assert.ok(html.includes(".meter-card { font-weight: 600; }"));
-    assert.ok(html.includes('const PANEL_VERSION = "0.4.0";'));
+    assert.ok(html.includes('const PANEL_VERSION = "0.4.1";'));
 
     // Verify replacement callback safely handles $-patterns in version string
-    const specialHtml = await loadPanelHtml("0.4.0-$&", uiUrl);
-    assert.ok(specialHtml.includes('const PANEL_VERSION = "0.4.0-$&";'));
+    const specialHtml = await loadPanelHtml("0.4.1-$&", uiUrl);
+    assert.ok(specialHtml.includes('const PANEL_VERSION = "0.4.1-$&";'));
     assert.equal(specialHtml.includes("__PANEL_VERSION__"), false);
 
     // Verify cachedHtmlPromise is cleared on failure so subsequent reads can retry
@@ -1184,7 +1191,7 @@ test("resources/read replaces panel.css, panel.js, and __PANEL_VERSION__ placeho
       getHtml: async () => {
         attempts += 1;
         if (attempts === 1) throw new Error("transient read failure");
-        return loadPanelHtml("0.4.0", uiUrl);
+        return loadPanelHtml("0.4.1", uiUrl);
       },
     });
     await assert.rejects(
@@ -1193,7 +1200,7 @@ test("resources/read replaces panel.css, panel.js, and __PANEL_VERSION__ placeho
     );
     const retryRes = await retryHandle({ id: 3, method: "resources/read", params: { uri: RESOURCE_URI } });
     assert.equal(attempts, 2);
-    assert.ok(retryRes.result.contents[0].text.includes('const PANEL_VERSION = "0.4.0";'));
+    assert.ok(retryRes.result.contents[0].text.includes('const PANEL_VERSION = "0.4.1";'));
   } finally {
     await rm(tempUi, { recursive: true, force: true });
   }
@@ -1266,7 +1273,336 @@ test("security audit: server/ and ui/ (when present) have no network calls and f
   assert.equal(/sk-[A-Za-z0-9]{16,}/.test(fixtureText), false, "Fixture must not contain API keys");
 });
 
-test("UI contract: ui/panel.js uses anthropic_additive and never anthropic_exclusive", async () => {
+test("v0.4.1 MF-1: mixed OpenAI/Anthropic weighted session cacheHitRate avoids double-counting when cached > input", () => {
+  const metrics = new ConversationMetrics();
+  metrics.append({
+    type: "session_meta",
+    payload: { id: SAMPLE_THREAD_ID, model_provider: "custom-relay" },
+  }, SAMPLE_THREAD_ID);
+
+  // Turn 1: OpenAI inclusive (10,000 input including 8,000 cached, 500 output)
+  metrics.append({
+    type: "event_msg",
+    payload: { type: "task_started", turn_id: "t-mix-1", started_at: 1767170000 },
+  }, SAMPLE_THREAD_ID);
+  metrics.append({
+    type: "token_usage_record",
+    payload: {
+      thread_id: SAMPLE_THREAD_ID,
+      turn_id: "t-mix-1",
+      model: "gpt-5.4",
+      usage: {
+        input_tokens: 10000,
+        cached_input_tokens: 8000,
+        cache_write_input_tokens: 0,
+        output_tokens: 500,
+      },
+      turn_token_usage: {
+        input_tokens: 10000,
+        cached_input_tokens: 8000,
+        cache_write_input_tokens: 0,
+        output_tokens: 500,
+      },
+      thread_token_usage: {
+        input_tokens: 10000,
+        cached_input_tokens: 8000,
+        cache_write_input_tokens: 0,
+        output_tokens: 500,
+      },
+    },
+  }, SAMPLE_THREAD_ID);
+  metrics.append({
+    type: "event_msg",
+    payload: { type: "task_complete", turn_id: "t-mix-1", duration_ms: 5000 },
+  }, SAMPLE_THREAD_ID);
+
+  // Turn 2: Anthropic additive (1,000 input, 10,000 cached, 1,000 cache_write, 400 output)
+  // Combined raw thread_token_usage has cached (18,000) > input (11,000)!
+  metrics.append({
+    type: "event_msg",
+    payload: { type: "task_started", turn_id: "t-mix-2", started_at: 1767170010 },
+  }, SAMPLE_THREAD_ID);
+  metrics.append({
+    type: "token_usage_record",
+    payload: {
+      thread_id: SAMPLE_THREAD_ID,
+      turn_id: "t-mix-2",
+      model: "claude-sonnet-4-6",
+      usage: {
+        input_tokens: 1000,
+        cached_input_tokens: 10000,
+        cache_write_input_tokens: 1000,
+        output_tokens: 400,
+      },
+      turn_token_usage: {
+        input_tokens: 1000,
+        cached_input_tokens: 10000,
+        cache_write_input_tokens: 1000,
+        output_tokens: 400,
+      },
+      thread_token_usage: {
+        input_tokens: 11000,
+        cached_input_tokens: 18000,
+        cache_write_input_tokens: 1000,
+        output_tokens: 900,
+      },
+    },
+  }, SAMPLE_THREAD_ID);
+  metrics.append({
+    type: "event_msg",
+    payload: { type: "task_complete", turn_id: "t-mix-2", duration_ms: 5000 },
+  }, SAMPLE_THREAD_ID);
+
+  const snap = metrics.snapshot({ threadId: SAMPLE_THREAD_ID });
+  // True weighted rate: (8000 + 10000) / (10000 + (1000 + 10000 + 1000)) = 18000 / 22000 = 0.8182
+  // Must NOT misclassify whole session as anthropic_additive (which would give 18000 / 30000 = 0.6)
+  assert.equal(snap.session.cacheHitRate, 0.8182);
+  assert.equal(snap.session.providerStyle, "unknown");
+  assert.equal(snap.session.totalTokens, 22900); // 10500 + 12400, no double-count of OpenAI's 8000 cached
+  assert.equal(snap.turn.providerStyle, "anthropic_additive");
+  assert.equal(snap.turn.cacheHitRate, 0.8333); // 10000 / 12000
+  assert.deepEqual(snap.warnings, []);
+});
+
+test("v0.4.1 MF-1: custom relay single claude-* model uses consistent anthropic_additive across turn, session, and models[0]", () => {
+  const metrics = new ConversationMetrics();
+  metrics.append({
+    type: "session_meta",
+    payload: { id: SAMPLE_THREAD_ID, model_provider: "custom-relay" },
+  }, SAMPLE_THREAD_ID);
+  metrics.append({
+    type: "event_msg",
+    payload: { type: "task_started", turn_id: "t-relay-1", started_at: 1767170000 },
+  }, SAMPLE_THREAD_ID);
+  metrics.append({
+    type: "token_usage_record",
+    payload: {
+      thread_id: SAMPLE_THREAD_ID,
+      turn_id: "t-relay-1",
+      model: "claude-sonnet-4-6",
+      usage: {
+        input_tokens: 2000,
+        cached_input_tokens: 1000,
+        cache_write_input_tokens: 0,
+        output_tokens: 300,
+      },
+      turn_token_usage: {
+        input_tokens: 2000,
+        cached_input_tokens: 1000,
+        cache_write_input_tokens: 0,
+        output_tokens: 300,
+      },
+      thread_token_usage: {
+        input_tokens: 2000,
+        cached_input_tokens: 1000,
+        cache_write_input_tokens: 0,
+        output_tokens: 300,
+      },
+    },
+  }, SAMPLE_THREAD_ID);
+  metrics.append({
+    type: "event_msg",
+    payload: { type: "task_complete", turn_id: "t-relay-1", duration_ms: 4000 },
+  }, SAMPLE_THREAD_ID);
+
+  const snap = metrics.snapshot({ threadId: SAMPLE_THREAD_ID });
+  assert.equal(snap.turn.providerStyle, "anthropic_additive");
+  assert.equal(snap.session.providerStyle, "anthropic_additive");
+  assert.equal(snap.models[0].providerStyle, "anthropic_additive");
+  assert.equal(snap.turn.cacheHitRate, 0.3333);
+  assert.equal(snap.session.cacheHitRate, 0.3333);
+  assert.equal(snap.models[0].cacheHitRate, 0.3333);
+  assert.equal(snap.turn.totalTokens, 3300);
+  assert.equal(snap.session.totalTokens, 3300);
+  assert.equal(snap.models[0].totalTokens, 3300);
+});
+
+test("v0.4.1 MF-2: models[] sanitizes invalid cache fields to null, merges model warnings, and outputs null when reasoning is absent", () => {
+  // Case 1: Invalid negative cache counter & omitted reasoning_output_tokens
+  const mInvalid = new ConversationMetrics();
+  mInvalid.append({
+    type: "session_meta",
+    payload: { id: SAMPLE_THREAD_ID, model_provider: "custom-relay" },
+  }, SAMPLE_THREAD_ID);
+  mInvalid.append({
+    type: "token_usage_record",
+    payload: {
+      thread_id: SAMPLE_THREAD_ID,
+      turn_id: "t-mf2-1",
+      model: "gpt-5.4",
+      usage: {
+        input_tokens: 2000,
+        cached_input_tokens: -10,
+        cache_write_input_tokens: -5,
+        output_tokens: 200,
+      },
+      turn_token_usage: {
+        input_tokens: 2000,
+        cached_input_tokens: 1000,
+        cache_write_input_tokens: 0,
+        output_tokens: 200,
+      },
+      thread_token_usage: {
+        input_tokens: 2000,
+        cached_input_tokens: 1000,
+        cache_write_input_tokens: 0,
+        output_tokens: 200,
+      },
+    },
+  }, SAMPLE_THREAD_ID);
+
+  const snapInvalid = mInvalid.snapshot({ threadId: SAMPLE_THREAD_ID });
+  assert.equal(snapInvalid.models.length, 1);
+  assert.equal(snapInvalid.models[0].cachedInputTokens, null);
+  assert.equal(snapInvalid.models[0].cacheWriteInputTokens, null);
+  assert.equal(snapInvalid.models[0].cacheHitRate, null);
+  assert.equal(snapInvalid.models[0].providerStyle, "unknown");
+  assert.equal(snapInvalid.models[0].reasoningOutputTokens, null);
+  assert.equal(snapInvalid.session.reasoningOutputTokens, null);
+  // Model-level warning must be merged into top-level warnings even when session/turn usage had valid cache
+  assert.ok(snapInvalid.warnings.some(w => w.includes("非法")));
+
+  // Case 2: Multi-model where one model has anomalous cached > input (unknown style) -> warning bubbles up & deduplicates
+  const mAnomalous = new ConversationMetrics();
+  mAnomalous.append({
+    type: "session_meta",
+    payload: { id: SAMPLE_THREAD_ID, model_provider: "custom-relay" },
+  }, SAMPLE_THREAD_ID);
+  mAnomalous.append({
+    type: "token_usage_record",
+    payload: {
+      thread_id: SAMPLE_THREAD_ID,
+      turn_id: "t-mf2-2",
+      model: "mystery-model-a",
+      usage: {
+        input_tokens: 1000,
+        cached_input_tokens: 5000,
+        cache_write_input_tokens: 0,
+        output_tokens: 100,
+      },
+      turn_token_usage: {
+        input_tokens: 1000,
+        cached_input_tokens: 5000,
+        cache_write_input_tokens: 0,
+        output_tokens: 100,
+      },
+      thread_token_usage: {
+        input_tokens: 10000,
+        cached_input_tokens: 5000,
+        cache_write_input_tokens: 0,
+        output_tokens: 500,
+      },
+    },
+  }, SAMPLE_THREAD_ID);
+  const snapAnom = mAnomalous.snapshot({ threadId: SAMPLE_THREAD_ID });
+  assert.equal(snapAnom.models[0].providerStyle, "unknown");
+  assert.equal(snapAnom.models[0].cacheHitRate, null);
+  assert.equal(snapAnom.models[0].reasoningOutputTokens, null);
+  assert.equal(snapAnom.warnings.filter(w => w.includes("无法确认计费口径")).length, 1);
+});
+
+test("v0.4.1 MF-3: missing payload.usage fallback never double-counts on counter regression or missing turn_id", () => {
+  // Case 1: turn_token_usage counter regression with turn_id
+  const mReg = new ConversationMetrics();
+  mReg.append({
+    type: "session_meta",
+    payload: { id: SAMPLE_THREAD_ID, model_provider: "openai" },
+  }, SAMPLE_THREAD_ID);
+  mReg.append({
+    type: "token_usage_record",
+    payload: {
+      thread_id: SAMPLE_THREAD_ID,
+      turn_id: "t-reg",
+      model: "gpt-5.4",
+      turn_token_usage: { input_tokens: 20000, cached_input_tokens: 16000, output_tokens: 1000, total_tokens: 21000 },
+      thread_token_usage: { input_tokens: 20000, cached_input_tokens: 16000, output_tokens: 1000, total_tokens: 21000 },
+    },
+  }, SAMPLE_THREAD_ID);
+  // Out-of-order / regressed cumulative block
+  mReg.append({
+    type: "token_usage_record",
+    payload: {
+      thread_id: SAMPLE_THREAD_ID,
+      turn_id: "t-reg",
+      model: "gpt-5.4",
+      turn_token_usage: { input_tokens: 12000, cached_input_tokens: 9000, output_tokens: 600, total_tokens: 12600 },
+      thread_token_usage: { input_tokens: 12000, cached_input_tokens: 9000, output_tokens: 600, total_tokens: 12600 },
+    },
+  }, SAMPLE_THREAD_ID);
+  // Next valid monotonic record after regression must diff against high-water mark (20000), not regressed (12000)
+  mReg.append({
+    type: "token_usage_record",
+    payload: {
+      thread_id: SAMPLE_THREAD_ID,
+      turn_id: "t-reg",
+      model: "gpt-5.4",
+      turn_token_usage: { input_tokens: 25000, cached_input_tokens: 20000, output_tokens: 1200, total_tokens: 26200 },
+      thread_token_usage: { input_tokens: 25000, cached_input_tokens: 20000, output_tokens: 1200, total_tokens: 26200 },
+    },
+  }, SAMPLE_THREAD_ID);
+
+  const snapReg = mReg.snapshot({ threadId: SAMPLE_THREAD_ID });
+  assert.equal(snapReg.models.length, 1);
+  assert.equal(snapReg.models[0].requests, 2);
+  assert.equal(snapReg.models[0].inputTokens, 25000);
+  assert.equal(snapReg.models[0].cachedInputTokens, 20000);
+  assert.equal(snapReg.models[0].outputTokens, 1200);
+  assert.equal(snapReg.models[0].totalTokens, 26200);
+  assert.ok(snapReg.warnings.some(w => w.includes("回退")));
+
+  // Case 2: Missing payload.turn_id and #currentTurnId === null -> diff thread_token_usage with regression protection
+  const mNoTurnId = new ConversationMetrics();
+  mNoTurnId.append({
+    type: "session_meta",
+    payload: { id: SAMPLE_THREAD_ID, model_provider: "openai" },
+  }, SAMPLE_THREAD_ID);
+  for (const [inp, cached, out] of [
+    [10000, 8000, 500],
+    [20000, 16000, 1000],
+    [30000, 24000, 1500],
+    [15000, 12000, 800], // regressed!
+  ]) {
+    mNoTurnId.append({
+      type: "token_usage_record",
+      payload: {
+        thread_id: SAMPLE_THREAD_ID,
+        model: "gpt-5.4",
+        turn_token_usage: { input_tokens: inp, cached_input_tokens: cached, output_tokens: out, total_tokens: inp + out },
+        thread_token_usage: { input_tokens: inp, cached_input_tokens: cached, output_tokens: out, total_tokens: inp + out },
+      },
+    }, SAMPLE_THREAD_ID);
+  }
+  const snapNoTurnId = mNoTurnId.snapshot({ threadId: SAMPLE_THREAD_ID });
+  assert.equal(snapNoTurnId.models.length, 1);
+  assert.equal(snapNoTurnId.models[0].requests, 3);
+  assert.equal(snapNoTurnId.models[0].inputTokens, 30000);
+  assert.equal(snapNoTurnId.models[0].cachedInputTokens, 24000);
+  assert.equal(snapNoTurnId.models[0].outputTokens, 1500);
+  assert.ok(snapNoTurnId.warnings.some(w => w.includes("回退")));
+
+  // Case 3: Missing payload.turn_id, #currentTurnId === null, and no thread_token_usage -> skip safely
+  const mTurnOnlyNoId = new ConversationMetrics();
+  mTurnOnlyNoId.append({
+    type: "token_usage_record",
+    payload: {
+      thread_id: SAMPLE_THREAD_ID,
+      model: "gpt-5.4",
+      turn_token_usage: { input_tokens: 10000, cached_input_tokens: 8000, output_tokens: 500 },
+    },
+  }, SAMPLE_THREAD_ID);
+  mTurnOnlyNoId.append({
+    type: "token_usage_record",
+    payload: {
+      thread_id: SAMPLE_THREAD_ID,
+      model: "gpt-5.4",
+      turn_token_usage: { input_tokens: 20000, cached_input_tokens: 16000, output_tokens: 1000 },
+    },
+  }, SAMPLE_THREAD_ID);
+  const snapTurnOnlyNoId = mTurnOnlyNoId.snapshot({ threadId: SAMPLE_THREAD_ID });
+  assert.deepEqual(snapTurnOnlyNoId.models, []);
+});
+
+test("UI contract: ui/panel.js uses anthropic_additive, handles unknown style, and preserves user toggle on error", async () => {
   const panelJsPath = join(REPO_ROOT, "ui", "panel.js");
   let exists = false;
   try {
@@ -1278,14 +1614,25 @@ test("UI contract: ui/panel.js uses anthropic_additive and never anthropic_exclu
   if (!exists) return;
 
   const panelSource = await readFile(panelJsPath, "utf8");
+  const legacyRemovedStyle = ["anthropic", "exclusive"].join("_");
   assert.equal(
     panelSource.includes("anthropic_additive"),
     true,
     'ui/panel.js must reference "anthropic_additive"',
   );
   assert.equal(
-    panelSource.includes("anthropic_exclusive"),
+    panelSource.includes(legacyRemovedStyle),
     false,
-    'ui/panel.js must not reference "anthropic_exclusive"',
+    "ui/panel.js must not reference removed legacy anthropic style",
+  );
+  assert.equal(
+    panelSource.includes("口径未确认"),
+    true,
+    'ui/panel.js must render neutral copy for providerStyle === "unknown"',
+  );
+  assert.equal(
+    panelSource.includes('preserveUserState: status === "error"'),
+    true,
+    'ui/panel.js must preserve modelsUserToggled across transient status === "error"',
   );
 });

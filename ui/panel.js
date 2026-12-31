@@ -1,6 +1,6 @@
 (() => {
   const RAW_PANEL_VERSION = "__PANEL_VERSION__";
-  const PANEL_VERSION = /^__.*__$/.test(RAW_PANEL_VERSION) ? "0.4.0" : RAW_PANEL_VERSION;
+  const PANEL_VERSION = /^__.*__$/.test(RAW_PANEL_VERSION) ? "0.4.1" : RAW_PANEL_VERSION;
   const POLL_INTERVAL_MS = 2000;
   const REQUEST_TIMEOUT_MS = 10000;
 
@@ -241,6 +241,11 @@
         ? `不含缓存 · 另计缓存读取 ${formatInt(cachedTokens)}`
         : "不含缓存（独立计入缓存读取/写入）";
     }
+    if (providerStyle === "unknown") {
+      return isFiniteNumber(cachedTokens) && cachedTokens > 0
+        ? `缓存读取 ${formatInt(cachedTokens)}（口径未确认）`
+        : "";
+    }
     if (isFiniteNumber(cachedTokens) && cachedTokens > 0) {
       return `含缓存读取 ${formatInt(cachedTokens)}`;
     }
@@ -413,16 +418,20 @@
     detailsEl.open = nextOpen;
   }
 
-  function resetModelsSection() {
-    lastModelsThreadKey = undefined;
-    modelsUserToggled = false;
-    modelsAutoExpanded = false;
+  function resetModelsSection({ preserveUserState = false } = {}) {
+    if (!preserveUserState) {
+      lastModelsThreadKey = undefined;
+      modelsUserToggled = false;
+      modelsAutoExpanded = false;
+    }
     lastModelsSignature = "";
     const section = el("models-section");
     const listEl = el("models-list");
     if (section) {
       section.hidden = true;
-      setModelsDetailsOpen(section, false);
+      if (!preserveUserState) {
+        setModelsDetailsOpen(section, false);
+      }
     }
     if (listEl) listEl.textContent = "";
   }
@@ -639,7 +648,7 @@
     const payload = extractPayload(result);
     if (!payload) {
       hasRenderedOk = false;
-      resetModelsSection();
+      resetModelsSection({ preserveUserState: true });
       renderWarnings([]);
       renderNotice("");
       renderFooter(null);
@@ -653,7 +662,7 @@
     const status = normalizeStatus(payload.status);
     if (status !== "ok") {
       hasRenderedOk = false;
-      resetModelsSection();
+      resetModelsSection({ preserveUserState: status === "error" });
       renderNotice("");
       renderEmptyState(status, payload.message);
       return;

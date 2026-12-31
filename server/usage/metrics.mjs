@@ -1,4 +1,4 @@
-export const METRICS_VERSION = "0.4.0";
+export const METRICS_VERSION = "0.4.1";
 
 const NON_MODEL_ITEM_TYPES = new Set([
   "commandexecution",
@@ -307,6 +307,7 @@ export function createEmptyTurn() {
     totalTokens: null,
     cacheHitRate: null,
     cacheRateNote: TURN_CACHE_NOTE,
+    providerStyle: null,
   };
 }
 
@@ -352,6 +353,7 @@ export function createUsageEnvelope({
 
 export class ConversationMetrics {
   #threadUsage = null;
+  #modelThreadBaseline = null;
   #legacyUsage = null;
   #model = null;
   #provider = null;
@@ -366,6 +368,8 @@ export class ConversationMetrics {
     if (!turn) {
       turn = {
         id: turnId,
+        model: null,
+        provider: null,
         hasTaskStarted: false,
         inProgress: false,
         completed: false,
@@ -376,6 +380,7 @@ export class ConversationMetrics {
         completedDurationMs: null,
         ttftMs: null,
         turnUsage: null,
+        modelTurnBaseline: null,
         legacyBaseline: null,
         legacyTurnUsage: null,
         nonModelIntervals: [],
@@ -400,6 +405,7 @@ export class ConversationMetrics {
         hasInvalidCacheWrite: false,
         outputTokens: 0,
         reasoningOutputTokens: 0,
+        hasReasoningOutputTokens: false,
         totalTokens: 0,
         allHaveTotalTokens: true,
         invalidCache: false,
@@ -431,6 +437,7 @@ export class ConversationMetrics {
 
     if (usage.reasoningOutputTokens != null) {
       entry.reasoningOutputTokens += usage.reasoningOutputTokens;
+      entry.hasReasoningOutputTokens = true;
     }
 
     if (usage.totalTokens != null) {
@@ -470,6 +477,11 @@ export class ConversationMetrics {
     if (record.type === "turn_context") {
       if (typeof payload.model === "string" && payload.model) {
         this.#model = payload.model;
+        const turnId = typeof payload.turn_id === "string" && payload.turn_id ? payload.turn_id : this.#currentTurnId;
+        if (turnId) {
+          const turn = this.#getOrCreateTurn(turnId);
+          turn.model = payload.model;
+        }
       }
       return;
     }
@@ -484,7 +496,12 @@ export class ConversationMetrics {
         this.#model = payload.model;
       }
 
-      const prevThreadUsage = this.#threadUsage;
+      const recordProvider =
+        typeof payload.model_provider === "string" && payload.model_provider
+          ? payload.model_provider
+          : (typeof payload.provider === "string" && payload.provider ? payload.provider : null);
+
+      const prevThreadBaseline = this.#modelThreadBaseline;
       const threadUsage = parseUsageBlock(payload.thread_token_usage);
       if (threadUsage) {
         this.#threadUsage = threadUsage;
@@ -493,14 +510,21 @@ export class ConversationMetrics {
       const turnId = typeof payload.turn_id === "string" && payload.turn_id ? payload.turn_id : this.#currentTurnId;
       const singleUsage = parseUsageBlock(payload.usage);
       const parsedTurnUsage = parseUsageBlock(payload.turn_token_usage);
-      let prevTurnUsage = null;
+      let turn = null;
+      let prevTurnBaseline = null;
 
       if (turnId) {
-        const turn = this.#getOrCreateTurn(turnId);
+        turn = this.#getOrCreateTurn(turnId);
         if (!this.#currentTurnId) {
           this.#currentTurnId = turnId;
         }
-        prevTurnUsage = turn.turnUsage;
+        if (typeof payload.model === "string" && payload.model) {
+          turn.model = payload.model;
+        }
+        if (recordProvider) {
+          turn.provider = recordProvider;
+        }
+        prevTurnBaseline = turn.modelTurnBaseline;
         if (parsedTurnUsage) {
           turn.turnUsage = parsedTurnUsage;
         } else if (!turn.turnUsage && singleUsage) {
@@ -509,15 +533,45 @@ export class ConversationMetrics {
       }
 
       let requestUsage = singleUsage;
-      if (!requestUsage && parsedTurnUsage) {
-        requestUsage = prevTurnUsage
-          ? (subtractUsageBlock(parsedTurnUsage, prevTurnUsage) ?? parsedTurnUsage)
-          : parsedTurnUsage;
-      }
-      if (!requestUsage && threadUsage) {
-        requestUsage = prevThreadUsage
-          ? (subtractUsageBlock(threadUsage, prevThreadUsage) ?? threadUsage)
-          : threadUsage;
+      if (requestUsage) {
+        if (turn && parsedTurnUsage && (!prevTurnBaseline || subtractUsageBlock(parsedTurnUsage, prevTurnBaseline) != null)) {
+          turn.modelTurnBaseline = parsedTurnUsage;
+        }
+        if (threadUsage && (!prevThreadBaseline || subtractUsageBlock(threadUsage, prevThreadBaseline) != null)) {
+          this.#modelThreadBaseline = threadUsage;
+        }
+      } else if (turn && parsedTurnUsage) {
+        if (prevTurnBaseline) {
+          const delta = subtractUsageBlock(parsedTurnUsage, prevTurnBaseline);
+          if (delta) {
+            requestUsage = delta;
+            turn.modelTurnBaseline = parsedTurnUsage;
+            if (threadUsage && (!prevThreadBaseline || subtractUsageBlock(threadUsage, prevThreadBaseline) != null)) {
+              this.#modelThreadBaseline = threadUsage;
+            }
+          } else {
+            this.#warnings.add("检测到累计 token 计数回退或乱序，已跳过部分按模型增量统计。");
+          }
+        } else {
+          requestUsage = parsedTurnUsage;
+          turn.modelTurnBaseline = parsedTurnUsage;
+          if (threadUsage && (!prevThreadBaseline || subtractUsageBlock(threadUsage, prevThreadBaseline) != null)) {
+            this.#modelThreadBaseline = threadUsage;
+          }
+        }
+      } else if (threadUsage) {
+        if (prevThreadBaseline) {
+          const delta = subtractUsageBlock(threadUsage, prevThreadBaseline);
+          if (delta) {
+            requestUsage = delta;
+            this.#modelThreadBaseline = threadUsage;
+          } else {
+            this.#warnings.add("检测到累计 token 计数回退或乱序，已跳过部分按模型增量统计。");
+          }
+        } else {
+          requestUsage = threadUsage;
+          this.#modelThreadBaseline = threadUsage;
+        }
       }
 
       if (requestUsage) {
@@ -525,10 +579,6 @@ export class ConversationMetrics {
           typeof payload.model === "string" && payload.model
             ? payload.model
             : (this.#model || "unknown");
-        const recordProvider =
-          typeof payload.model_provider === "string" && payload.model_provider
-            ? payload.model_provider
-            : (typeof payload.provider === "string" && payload.provider ? payload.provider : null);
         this.#recordModelUsage(modelKey, recordProvider, requestUsage);
       }
       return;
@@ -744,23 +794,24 @@ export class ConversationMetrics {
             ? null
             : entry.cacheWriteInputTokens,
         outputTokens: entry.outputTokens,
-        reasoningOutputTokens: entry.reasoningOutputTokens,
+        reasoningOutputTokens: entry.hasReasoningOutputTokens ? entry.reasoningOutputTokens : null,
         totalTokens: entry.allHaveTotalTokens ? entry.totalTokens : null,
         invalidCache: entry.invalidCache,
       };
       const providerHint = [provider, entry.model].filter(Boolean).join(" ") || null;
       const modelCache = computeCacheMetrics(modelUsage, providerHint);
+      if (modelCache.warning) warnings.add(modelCache.warning);
       const totalTokens = resolveTotalTokens(modelUsage, modelCache.providerStyle);
 
       models.push({
         model: entry.model,
         provider,
         requests: entry.requests,
-        inputTokens: entry.inputTokens,
-        cachedInputTokens: entry.cachedInputTokens,
-        cacheWriteInputTokens: entry.cacheWriteInputTokens,
-        outputTokens: entry.outputTokens,
-        reasoningOutputTokens: entry.reasoningOutputTokens,
+        inputTokens: modelUsage.inputTokens,
+        cachedInputTokens: modelUsage.cachedInputTokens,
+        cacheWriteInputTokens: modelUsage.cacheWriteInputTokens,
+        outputTokens: modelUsage.outputTokens,
+        reasoningOutputTokens: modelUsage.reasoningOutputTokens,
         totalTokens,
         cacheHitRate: modelCache.cacheHitRate,
         providerStyle: modelCache.providerStyle,
@@ -778,7 +829,96 @@ export class ConversationMetrics {
     const hasUsage = sessionUsage !== null || turnUsage !== null || models.length > 0;
 
     // Session cache metrics
-    const sessionCache = computeCacheMetrics(sessionUsage, this.#provider);
+    const hasOpenAiModel = models.some(m => m.providerStyle === "openai_inclusive");
+    const hasAnthropicModel = models.some(m => m.providerStyle === "anthropic_additive");
+    const isMixedStyleSession = models.length > 1 && hasOpenAiModel && hasAnthropicModel;
+
+    let sessionCache;
+    let sessionTotalTokens = null;
+
+    if (!sessionUsage) {
+      sessionCache = { cacheHitRate: null, providerStyle: null, warning: null };
+    } else if (isMixedStyleSession) {
+      if (sessionUsage.invalidCache) {
+        sessionCache = {
+          cacheHitRate: null,
+          providerStyle: "unknown",
+          warning: "检测到非法的缓存 token 计数，已跳过缓存命中率计算。",
+        };
+      } else {
+        let validCached = 0;
+        let validEffectiveInput = 0;
+        for (const m of models) {
+          if (m.providerStyle === "openai_inclusive" && m.cachedInputTokens != null) {
+            validCached += m.cachedInputTokens;
+            validEffectiveInput += m.inputTokens;
+          } else if (
+            m.providerStyle === "anthropic_additive" &&
+            m.cachedInputTokens != null &&
+            m.cacheWriteInputTokens != null
+          ) {
+            validCached += m.cachedInputTokens;
+            validEffectiveInput += m.inputTokens + m.cachedInputTokens + m.cacheWriteInputTokens;
+          }
+        }
+        const rate = validEffectiveInput > 0 ? round4(validCached / validEffectiveInput) : null;
+        if (rate != null && (rate < 0 || rate > 1 || !Number.isFinite(rate))) {
+          sessionCache = {
+            cacheHitRate: null,
+            providerStyle: "unknown",
+            warning: "缓存命中率超出合理范围，已隐藏异常值。",
+          };
+        } else {
+          sessionCache = {
+            cacheHitRate: rate,
+            providerStyle: "unknown",
+            warning: null,
+          };
+        }
+      }
+      if (sessionUsage.totalTokens != null) {
+        sessionTotalTokens = sessionUsage.totalTokens;
+      } else {
+        let anthropicAdditiveExtra = 0;
+        for (const m of models) {
+          if (
+            m.providerStyle === "anthropic_additive" &&
+            m.cachedInputTokens != null &&
+            m.cacheWriteInputTokens != null
+          ) {
+            anthropicAdditiveExtra += m.cachedInputTokens + m.cacheWriteInputTokens;
+          }
+        }
+        sessionTotalTokens = sessionUsage.inputTokens + sessionUsage.outputTokens + anthropicAdditiveExtra;
+      }
+    } else {
+      let sessionProviderHint;
+      if (models.length === 1) {
+        const onlyModel = models[0];
+        const modelName = onlyModel.model !== "unknown" ? onlyModel.model : this.#model;
+        sessionProviderHint = [onlyModel.provider ?? this.#provider, modelName].filter(Boolean).join(" ") || null;
+      } else if (models.length > 1) {
+        const targetStyle = hasAnthropicModel
+          ? "anthropic_additive"
+          : (hasOpenAiModel ? "openai_inclusive" : null);
+        const hintParts = [this.#provider];
+        if (targetStyle) {
+          for (const m of models) {
+            if (m.providerStyle !== targetStyle) continue;
+            if (m.provider) hintParts.push(m.provider);
+            if (m.model && m.model !== "unknown") hintParts.push(m.model);
+          }
+        } else if (this.#model) {
+          hintParts.push(this.#model);
+        }
+        sessionProviderHint = hintParts.filter(Boolean).join(" ") || null;
+      } else {
+        sessionProviderHint = [this.#provider, this.#model].filter(Boolean).join(" ") || null;
+      }
+      sessionCache = computeCacheMetrics(sessionUsage, sessionProviderHint);
+      sessionTotalTokens = resolveTotalTokens(sessionUsage, sessionCache.providerStyle);
+    }
+
     if (sessionCache.warning) warnings.add(sessionCache.warning);
 
     const session = sessionUsage
@@ -788,7 +928,7 @@ export class ConversationMetrics {
           cacheWriteInputTokens: sessionUsage.cacheWriteInputTokens,
           outputTokens: sessionUsage.outputTokens,
           reasoningOutputTokens: sessionUsage.reasoningOutputTokens,
-          totalTokens: resolveTotalTokens(sessionUsage, sessionCache.providerStyle),
+          totalTokens: sessionTotalTokens,
           cacheHitRate: sessionCache.cacheHitRate,
           cacheRateNote: SESSION_CACHE_NOTE,
           providerStyle: sessionCache.providerStyle,
@@ -879,7 +1019,10 @@ export class ConversationMetrics {
     const overall = computeTps(turnOutputTokens, durationMs, ttftMs);
     const active = computeTps(turnOutputTokens, activeDurationMs, ttftMs);
 
-    const turnCache = computeCacheMetrics(turnUsage, this.#provider);
+    const turnProvider = turnState?.provider ?? this.#provider;
+    const turnModel = turnState?.model ?? this.#model;
+    const turnProviderHint = [turnProvider, turnModel].filter(Boolean).join(" ") || null;
+    const turnCache = computeCacheMetrics(turnUsage, turnProviderHint);
     if (turnCache.warning) warnings.add(turnCache.warning);
 
     // If session had no providerStyle yet, inherit from turnCache if available
@@ -906,6 +1049,7 @@ export class ConversationMetrics {
       totalTokens: resolveTotalTokens(turnUsage, turnCache.providerStyle),
       cacheHitRate: turnCache.cacheHitRate,
       cacheRateNote: TURN_CACHE_NOTE,
+      providerStyle: turnCache.providerStyle,
     };
 
     return createUsageEnvelope({

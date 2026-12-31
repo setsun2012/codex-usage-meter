@@ -447,7 +447,7 @@
               <span id="model-tag" class="meta-pill" hidden></span>
               <span id="provider-tag" class="meta-pill" hidden></span>
             </div>
-            <span id="version-tag" class="version-text">v0.4.0</span>
+            <span id="version-tag" class="version-text">v0.4.1</span>
           </footer>
         </main>
       </div>
@@ -472,7 +472,7 @@
           caption: "已完成的典型长任务：展示双口径速度、用时拆分、缓存命中与单列推理 token（1 个模型默认收起）",
           transport: "structuredContent",
           payload: {
-            version: "0.4.0",
+            version: "0.4.1",
             status: "ok",
             message: null,
             threadId: "thr_demo_sanitized_01",
@@ -497,6 +497,7 @@
               totalTokens: 10720504,
               cacheHitRate: 0.7691,
               cacheRateNote: "本轮按 token 加权",
+              providerStyle: "openai_inclusive",
             },
             session: {
               inputTokens: 21274688,
@@ -534,12 +535,12 @@
           caption: "同一对话中切换过 2 个模型：自动展开「按模型明细」，支持手动收起，并同时展示 OpenAI 与 Anthropic 缓存口径差异",
           transport: "structuredContent",
           payload: {
-            version: "0.4.0",
+            version: "0.4.1",
             status: "ok",
             message: null,
             threadId: "thr_demo_sanitized_multi",
             model: "gpt-6.3-astra",
-            provider: "keyruo",
+            provider: "custom-relay",
             turn: {
               id: "turn_demo_multi",
               inProgress: false,
@@ -559,6 +560,7 @@
               totalTokens: 1854810,
               cacheHitRate: 0.82,
               cacheRateNote: "本轮按 token 加权",
+              providerStyle: "openai_inclusive",
             },
             session: {
               inputTokens: 21338888,
@@ -569,12 +571,12 @@
               totalTokens: 22176501,
               cacheHitRate: 0.8186,
               cacheRateNote: "累计含每步重复发送的上下文",
-              providerStyle: "openai_inclusive",
+              providerStyle: "unknown",
             },
             models: [
               {
                 model: "gpt-6.3-astra",
-                provider: "keyruo",
+                provider: "custom-relay",
                 requests: 141,
                 inputTokens: 21274688,
                 cachedInputTokens: 17429143,
@@ -610,7 +612,7 @@
           caption: "正在进行的轮次：显示绿色实时状态，并验证 content[0].text JSON 回退解析路径",
           transport: "contentTextFallback",
           payload: {
-            version: "0.4.0",
+            version: "0.4.1",
             status: "ok",
             message: null,
             threadId: "thr_demo_sanitized_02",
@@ -635,6 +637,7 @@
               totalTokens: 150082,
               cacheHitRate: 0.807,
               cacheRateNote: "本轮按 token 加权",
+              providerStyle: "openai_inclusive",
             },
             session: {
               inputTokens: 982400,
@@ -672,7 +675,7 @@
           caption: "防爆表拦截：速度严格显示 —，并给出中文原因（too_short / below_ttft）与轻量警告条",
           transport: "structuredContent",
           payload: {
-            version: "0.4.0",
+            version: "0.4.1",
             status: "ok",
             message: null,
             threadId: "thr_demo_sanitized_03",
@@ -697,6 +700,7 @@
               totalTokens: 18720,
               cacheHitRate: 0.7717,
               cacheRateNote: "本轮按 token 加权",
+              providerStyle: "openai_inclusive",
             },
             session: {
               inputTokens: 184000,
@@ -736,7 +740,7 @@
           caption: "覆盖另外两种拦截原因：missing_timing 与 no_output（同时验证 models 为空时隐藏按模型明细）",
           transport: "structuredContent",
           payload: {
-            version: "0.4.0",
+            version: "0.4.1",
             status: "ok",
             message: null,
             threadId: "thr_demo_sanitized_04",
@@ -761,6 +765,7 @@
               totalTokens: 25600,
               cacheHitRate: 0,
               cacheRateNote: "本轮按 token 加权",
+              providerStyle: "openai_inclusive",
             },
             session: {
               inputTokens: 25600,
@@ -785,7 +790,7 @@
           caption: "Anthropic 风格供应商样本：当 cacheWriteInputTokens > 0 时，本轮、累计与模型明细均显式展示「缓存写入」行",
           transport: "structuredContent",
           payload: {
-            version: "0.4.0",
+            version: "0.4.1",
             status: "ok",
             message: null,
             threadId: "thr_demo_sanitized_05",
@@ -810,6 +815,7 @@
               totalTokens: 167338,
               cacheHitRate: 0.6946,
               cacheRateNote: "本轮按含缓存读取与写入的总输入计算",
+              providerStyle: "anthropic_additive",
             },
             session: {
               inputTokens: 143500,
@@ -849,7 +855,7 @@
           caption: "status = no_thread 时的中文引导界面",
           transport: "structuredContent",
           payload: {
-            version: "0.4.0",
+            version: "0.4.1",
             status: "no_thread",
             message: null,
             threadId: null,
@@ -857,6 +863,7 @@
             provider: null,
             turn: null,
             session: null,
+            models: [],
             warnings: [],
           },
         },
@@ -866,7 +873,7 @@
           caption: "status = not_found 时的友好提示",
           transport: "structuredContent",
           payload: {
-            version: "0.4.0",
+            version: "0.4.1",
             status: "not_found",
             message: "尚未在本地记录中找到该对话，发送一条消息后会自动同步。",
             threadId: "thr_demo_new",
@@ -874,6 +881,7 @@
             provider: null,
             turn: null,
             session: null,
+            models: [],
             warnings: [],
           },
         },
@@ -883,7 +891,7 @@
           caption: "status = empty 时的友好提示",
           transport: "structuredContent",
           payload: {
-            version: "0.4.0",
+            version: "0.4.1",
             status: "empty",
             message: null,
             threadId: "thr_demo_empty",
@@ -891,6 +899,7 @@
             provider: "openai",
             turn: null,
             session: null,
+            models: [],
             warnings: [],
           },
         },
@@ -900,7 +909,7 @@
           caption: "status = error 时的友好中文提示与警告",
           transport: "structuredContent",
           payload: {
-            version: "0.4.0",
+            version: "0.4.1",
             status: "error",
             message: "本地会话数据库暂时繁忙，系统会在 2 秒后自动重试。",
             threadId: "thr_demo_err",
@@ -908,6 +917,7 @@
             provider: null,
             turn: null,
             session: null,
+            models: [],
             warnings: ["SQLite 文件当前被占用，已跳过本次读取。"],
           },
         },
