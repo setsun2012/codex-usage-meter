@@ -73,7 +73,7 @@ test("fixture replay matches verified dual-metric numbers and cache rates", asyn
 
   // Full streaming replay via readRolloutFile
   const result = await readRolloutFile(FIXTURE_PATH, { threadId: SAMPLE_THREAD_ID });
-  assert.equal(result.version, "0.3.0");
+  assert.equal(result.version, "0.4.0");
   assert.equal(result.status, "ok");
   assert.equal(result.threadId, SAMPLE_THREAD_ID);
   assert.equal(result.model, "gpt-5.4");
@@ -109,7 +109,302 @@ test("fixture replay matches verified dual-metric numbers and cache rates", asyn
   assert.equal(result.session.cacheHitRate, 0.8192);
   assert.equal(result.session.cacheRateNote, "累计含每步重复发送的上下文");
   assert.equal(result.session.providerStyle, "openai_inclusive");
+  assert.deepEqual(result.models, [
+    {
+      model: "gpt-5.4",
+      provider: "openai",
+      requests: 2,
+      inputTokens: 21274688,
+      cachedInputTokens: 17429143,
+      cacheWriteInputTokens: 0,
+      outputTokens: 111193,
+      reasoningOutputTokens: 22080,
+      totalTokens: 21385881,
+      cacheHitRate: 0.8192,
+      providerStyle: "openai_inclusive",
+      isCurrent: true,
+    },
+  ]);
   assert.deepEqual(result.warnings, []);
+});
+
+test("multi-model session splits per-model usage, respects thread_id filter, and preserves provider/model", () => {
+  const metrics = new ConversationMetrics();
+  metrics.append({
+    type: "session_meta",
+    payload: { id: SAMPLE_THREAD_ID, model_provider: "keyruo" },
+  }, SAMPLE_THREAD_ID);
+
+  // Turn 1: gpt-6.3-astra (2 requests, OpenAI inclusive style)
+  metrics.append({
+    type: "event_msg",
+    payload: { type: "task_started", turn_id: "turn-m1", started_at: 1767170000 },
+  }, SAMPLE_THREAD_ID);
+  metrics.append({
+    type: "token_usage_record",
+    payload: {
+      thread_id: SAMPLE_THREAD_ID,
+      turn_id: "turn-m1",
+      model: "gpt-6.3-astra",
+      usage: {
+        input_tokens: 10000,
+        cached_input_tokens: 8000,
+        cache_write_input_tokens: 0,
+        output_tokens: 500,
+        reasoning_output_tokens: 100,
+        total_tokens: 10500,
+      },
+      turn_token_usage: {
+        input_tokens: 10000,
+        cached_input_tokens: 8000,
+        cache_write_input_tokens: 0,
+        output_tokens: 500,
+        reasoning_output_tokens: 100,
+        total_tokens: 10500,
+      },
+      thread_token_usage: {
+        input_tokens: 10000,
+        cached_input_tokens: 8000,
+        cache_write_input_tokens: 0,
+        output_tokens: 500,
+        reasoning_output_tokens: 100,
+        total_tokens: 10500,
+      },
+    },
+  }, SAMPLE_THREAD_ID);
+  metrics.append({
+    type: "token_usage_record",
+    payload: {
+      thread_id: SAMPLE_THREAD_ID,
+      turn_id: "turn-m1",
+      model: "gpt-6.3-astra",
+      usage: {
+        input_tokens: 20000,
+        cached_input_tokens: 16000,
+        cache_write_input_tokens: 0,
+        output_tokens: 1000,
+        reasoning_output_tokens: 200,
+        total_tokens: 21000,
+      },
+      turn_token_usage: {
+        input_tokens: 30000,
+        cached_input_tokens: 24000,
+        cache_write_input_tokens: 0,
+        output_tokens: 1500,
+        reasoning_output_tokens: 300,
+        total_tokens: 31500,
+      },
+      thread_token_usage: {
+        input_tokens: 30000,
+        cached_input_tokens: 24000,
+        cache_write_input_tokens: 0,
+        output_tokens: 1500,
+        reasoning_output_tokens: 300,
+        total_tokens: 31500,
+      },
+    },
+  }, SAMPLE_THREAD_ID);
+  metrics.append({
+    type: "event_msg",
+    payload: { type: "task_complete", turn_id: "turn-m1", duration_ms: 15000, time_to_first_token_ms: 1000 },
+  }, SAMPLE_THREAD_ID);
+
+  // Unrelated thread record must be ignored
+  metrics.append({
+    type: "token_usage_record",
+    payload: {
+      thread_id: "00000000-0000-4000-8000-000000000099",
+      turn_id: "turn-other",
+      model: "subagent-ignored-model",
+      usage: {
+        input_tokens: 99999,
+        cached_input_tokens: 50000,
+        cache_write_input_tokens: 0,
+        output_tokens: 9999,
+        reasoning_output_tokens: 1000,
+        total_tokens: 109998,
+      },
+      turn_token_usage: {
+        input_tokens: 99999,
+        cached_input_tokens: 50000,
+        cache_write_input_tokens: 0,
+        output_tokens: 9999,
+        reasoning_output_tokens: 1000,
+        total_tokens: 109998,
+      },
+      thread_token_usage: {
+        input_tokens: 99999,
+        cached_input_tokens: 50000,
+        cache_write_input_tokens: 0,
+        output_tokens: 9999,
+        reasoning_output_tokens: 1000,
+        total_tokens: 109998,
+      },
+    },
+  }, SAMPLE_THREAD_ID);
+
+  // Turn 2: switch to claude-sonnet-4 (1 request, Anthropic additive style, lower totalTokens than gpt-6.3-astra)
+  metrics.append({
+    type: "event_msg",
+    payload: { type: "task_started", turn_id: "turn-m2", started_at: 1767170100 },
+  }, SAMPLE_THREAD_ID);
+  metrics.append({
+    type: "token_usage_record",
+    payload: {
+      thread_id: SAMPLE_THREAD_ID,
+      turn_id: "turn-m2",
+      model: "claude-sonnet-4",
+      usage: {
+        input_tokens: 1000,
+        cached_input_tokens: 3000,
+        cache_write_input_tokens: 1000,
+        output_tokens: 400,
+        reasoning_output_tokens: 80,
+        total_tokens: 5400,
+      },
+      turn_token_usage: {
+        input_tokens: 1000,
+        cached_input_tokens: 3000,
+        cache_write_input_tokens: 1000,
+        output_tokens: 400,
+        reasoning_output_tokens: 80,
+        total_tokens: 5400,
+      },
+      thread_token_usage: {
+        input_tokens: 31000,
+        cached_input_tokens: 27000,
+        cache_write_input_tokens: 1000,
+        output_tokens: 1900,
+        reasoning_output_tokens: 380,
+        total_tokens: 36900,
+      },
+    },
+  }, SAMPLE_THREAD_ID);
+  metrics.append({
+    type: "event_msg",
+    payload: { type: "task_complete", turn_id: "turn-m2", duration_ms: 8000, time_to_first_token_ms: 900 },
+  }, SAMPLE_THREAD_ID);
+
+  const snap = metrics.snapshot({ threadId: SAMPLE_THREAD_ID });
+  assert.equal(snap.version, "0.4.0");
+  assert.equal(snap.status, "ok");
+  assert.equal(snap.provider, "keyruo");
+  assert.equal(snap.model, "claude-sonnet-4");
+
+  assert.equal(snap.models.length, 2);
+  assert.ok(snap.models[0].totalTokens > snap.models[1].totalTokens);
+
+  assert.deepEqual(snap.models[0], {
+    model: "gpt-6.3-astra",
+    provider: "keyruo",
+    requests: 2,
+    inputTokens: 30000,
+    cachedInputTokens: 24000,
+    cacheWriteInputTokens: 0,
+    outputTokens: 1500,
+    reasoningOutputTokens: 300,
+    totalTokens: 31500,
+    cacheHitRate: 0.8,
+    providerStyle: "openai_inclusive",
+    isCurrent: false,
+  });
+
+  assert.deepEqual(snap.models[1], {
+    model: "claude-sonnet-4",
+    provider: "keyruo",
+    requests: 1,
+    inputTokens: 1000,
+    cachedInputTokens: 3000,
+    cacheWriteInputTokens: 1000,
+    outputTokens: 400,
+    reasoningOutputTokens: 80,
+    totalTokens: 5400,
+    cacheHitRate: 0.6,
+    providerStyle: "anthropic_additive",
+    isCurrent: true,
+  });
+
+  const sumBy = key => snap.models.reduce((acc, item) => acc + item[key], 0);
+  assert.equal(sumBy("requests"), 3);
+  assert.equal(sumBy("inputTokens"), snap.session.inputTokens);
+  assert.equal(sumBy("outputTokens"), snap.session.outputTokens);
+  assert.equal(sumBy("reasoningOutputTokens"), snap.session.reasoningOutputTokens);
+  assert.equal(sumBy("totalTokens"), snap.session.totalTokens);
+});
+
+test("legacy token_count returns models: [] safely and missing payload.model falls back to current model or unknown", () => {
+  // Legacy token_count only (no token_usage_record)
+  const legacyMetrics = new ConversationMetrics();
+  legacyMetrics.append({
+    type: "session_meta",
+    payload: { id: SAMPLE_THREAD_ID, model_provider: "openai" },
+  }, SAMPLE_THREAD_ID);
+  legacyMetrics.append({
+    type: "event_msg",
+    payload: { type: "task_started", turn_id: "turn-legacy", started_at: 1767170000 },
+  }, SAMPLE_THREAD_ID);
+  legacyMetrics.append({
+    type: "event_msg",
+    payload: {
+      type: "token_count",
+      info: {
+        total_token_usage: {
+          input_tokens: 4000,
+          cached_input_tokens: 2000,
+          output_tokens: 400,
+          reasoning_output_tokens: 50,
+          total_tokens: 4400,
+        },
+      },
+    },
+  }, SAMPLE_THREAD_ID);
+  legacyMetrics.append({
+    type: "event_msg",
+    payload: { type: "task_complete", turn_id: "turn-legacy", duration_ms: 5000 },
+  }, SAMPLE_THREAD_ID);
+
+  const legacySnap = legacyMetrics.snapshot({ threadId: SAMPLE_THREAD_ID });
+  assert.equal(legacySnap.status, "ok");
+  assert.equal(legacySnap.session.outputTokens, 400);
+  assert.deepEqual(legacySnap.models, []);
+
+  // Missing payload.model falls back to current this.#model (from turn_context)
+  const fallbackModelMetrics = new ConversationMetrics();
+  fallbackModelMetrics.append({
+    type: "turn_context",
+    payload: { turn_id: "turn-fb", model: "gpt-5.4" },
+  }, SAMPLE_THREAD_ID);
+  fallbackModelMetrics.append({
+    type: "token_usage_record",
+    payload: {
+      thread_id: SAMPLE_THREAD_ID,
+      turn_id: "turn-fb",
+      usage: { input_tokens: 2000, cached_input_tokens: 1000, output_tokens: 200, total_tokens: 2200 },
+      turn_token_usage: { input_tokens: 2000, cached_input_tokens: 1000, output_tokens: 200, total_tokens: 2200 },
+      thread_token_usage: { input_tokens: 2000, cached_input_tokens: 1000, output_tokens: 200, total_tokens: 2200 },
+    },
+  }, SAMPLE_THREAD_ID);
+  const fbSnap = fallbackModelMetrics.snapshot({ threadId: SAMPLE_THREAD_ID });
+  assert.equal(fbSnap.models.length, 1);
+  assert.equal(fbSnap.models[0].model, "gpt-5.4");
+  assert.equal(fbSnap.models[0].isCurrent, true);
+
+  // Missing payload.model and no prior model falls back to "unknown"
+  const unknownModelMetrics = new ConversationMetrics();
+  unknownModelMetrics.append({
+    type: "token_usage_record",
+    payload: {
+      thread_id: SAMPLE_THREAD_ID,
+      turn_id: "turn-unk",
+      usage: { input_tokens: 1000, cached_input_tokens: 500, output_tokens: 100, total_tokens: 1100 },
+      turn_token_usage: { input_tokens: 1000, cached_input_tokens: 500, output_tokens: 100, total_tokens: 1100 },
+      thread_token_usage: { input_tokens: 1000, cached_input_tokens: 500, output_tokens: 100, total_tokens: 1100 },
+    },
+  }, SAMPLE_THREAD_ID);
+  const unkSnap = unknownModelMetrics.snapshot({ threadId: SAMPLE_THREAD_ID });
+  assert.equal(unkSnap.models.length, 1);
+  assert.equal(unkSnap.models[0].model, "unknown");
+  assert.equal(unkSnap.models[0].isCurrent, false);
 });
 
 test("anti-spike guards reject too_short, below_ttft, active too_short, and no_output", () => {
@@ -770,7 +1065,7 @@ test("MCP stdio child process handles initialize, resources/read, and tools/call
       .split(/\r?\n/)
       .map(line => JSON.parse(line));
     assert.equal(responses.length, 3);
-    assert.equal(responses[0].result.serverInfo.version, "0.3.0");
+    assert.equal(responses[0].result.serverInfo.version, "0.4.0");
     assert.equal(responses[1].result.contents[0].uri, RESOURCE_URI);
     assert.equal(responses[2].result.structuredContent.status, "ok");
     assert.equal(responses[2].result.structuredContent.turn.overallTps, 20.5);
@@ -796,7 +1091,7 @@ test("MCP server registers conversation_usage, UI resource, and returns structur
   const initRes = await handle({ id: 1, method: "initialize", params: { protocolVersion: "2025-11-25" } });
   assert.equal(initRes.result.serverInfo.name, "codex-usage-panel");
   assert.equal(initRes.result.serverInfo.title, "模型用量");
-  assert.equal(initRes.result.serverInfo.version, "0.3.0");
+  assert.equal(initRes.result.serverInfo.version, "0.4.0");
 
   const toolsRes = await handle({ id: 2, method: "tools/list", params: {} });
   assert.equal(toolsRes.result.tools.length, 1);
@@ -866,8 +1161,8 @@ test("resources/read replaces panel.css, panel.js, and __PANEL_VERSION__ placeho
 
     const uiUrl = pathToFileURL(`${tempUi}${sep}`);
     const handle = createMcpHandler({
-      version: "0.3.0",
-      getHtml: () => loadPanelHtml("0.3.0", uiUrl),
+      version: "0.4.0",
+      getHtml: () => loadPanelHtml("0.4.0", uiUrl),
     });
 
     const readRes = await handle({ id: 1, method: "resources/read", params: { uri: RESOURCE_URI } });
@@ -876,11 +1171,11 @@ test("resources/read replaces panel.css, panel.js, and __PANEL_VERSION__ placeho
     assert.equal(html.includes("/* panel.js */"), false);
     assert.equal(html.includes("__PANEL_VERSION__"), false);
     assert.ok(html.includes(".meter-card { font-weight: 600; }"));
-    assert.ok(html.includes('const PANEL_VERSION = "0.3.0";'));
+    assert.ok(html.includes('const PANEL_VERSION = "0.4.0";'));
 
     // Verify replacement callback safely handles $-patterns in version string
-    const specialHtml = await loadPanelHtml("0.3.0-$&", uiUrl);
-    assert.ok(specialHtml.includes('const PANEL_VERSION = "0.3.0-$&";'));
+    const specialHtml = await loadPanelHtml("0.4.0-$&", uiUrl);
+    assert.ok(specialHtml.includes('const PANEL_VERSION = "0.4.0-$&";'));
     assert.equal(specialHtml.includes("__PANEL_VERSION__"), false);
 
     // Verify cachedHtmlPromise is cleared on failure so subsequent reads can retry
@@ -889,7 +1184,7 @@ test("resources/read replaces panel.css, panel.js, and __PANEL_VERSION__ placeho
       getHtml: async () => {
         attempts += 1;
         if (attempts === 1) throw new Error("transient read failure");
-        return loadPanelHtml("0.3.0", uiUrl);
+        return loadPanelHtml("0.4.0", uiUrl);
       },
     });
     await assert.rejects(
@@ -898,7 +1193,7 @@ test("resources/read replaces panel.css, panel.js, and __PANEL_VERSION__ placeho
     );
     const retryRes = await retryHandle({ id: 3, method: "resources/read", params: { uri: RESOURCE_URI } });
     assert.equal(attempts, 2);
-    assert.ok(retryRes.result.contents[0].text.includes('const PANEL_VERSION = "0.3.0";'));
+    assert.ok(retryRes.result.contents[0].text.includes('const PANEL_VERSION = "0.4.0";'));
   } finally {
     await rm(tempUi, { recursive: true, force: true });
   }
@@ -969,4 +1264,28 @@ test("security audit: server/ and ui/ (when present) have no network calls and f
   assert.equal(/[A-Za-z]:\\Users\\/i.test(fixtureText), false, "Fixture must not contain Windows user profile paths");
   assert.equal(/\/Users\/[^/]+\//i.test(fixtureText), false, "Fixture must not contain macOS user profile paths");
   assert.equal(/sk-[A-Za-z0-9]{16,}/.test(fixtureText), false, "Fixture must not contain API keys");
+});
+
+test("UI contract: ui/panel.js uses anthropic_additive and never anthropic_exclusive", async () => {
+  const panelJsPath = join(REPO_ROOT, "ui", "panel.js");
+  let exists = false;
+  try {
+    await access(panelJsPath);
+    exists = true;
+  } catch {
+    exists = false;
+  }
+  if (!exists) return;
+
+  const panelSource = await readFile(panelJsPath, "utf8");
+  assert.equal(
+    panelSource.includes("anthropic_additive"),
+    true,
+    'ui/panel.js must reference "anthropic_additive"',
+  );
+  assert.equal(
+    panelSource.includes("anthropic_exclusive"),
+    false,
+    'ui/panel.js must not reference "anthropic_exclusive"',
+  );
 });

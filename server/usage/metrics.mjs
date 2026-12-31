@@ -1,4 +1,4 @@
-export const METRICS_VERSION = "0.3.0";
+export const METRICS_VERSION = "0.4.0";
 
 const NON_MODEL_ITEM_TYPES = new Set([
   "commandexecution",
@@ -333,6 +333,7 @@ export function createUsageEnvelope({
   provider = null,
   turn = createEmptyTurn(),
   session = createEmptySession(),
+  models = [],
   warnings = [],
 } = {}) {
   return {
@@ -344,6 +345,7 @@ export function createUsageEnvelope({
     provider,
     turn,
     session,
+    models,
     warnings,
   };
 }
@@ -354,6 +356,7 @@ export class ConversationMetrics {
   #model = null;
   #provider = null;
   #turns = new Map();
+  #models = new Map();
   #currentTurnId = null;
   #warnings = new Set();
 
@@ -380,6 +383,61 @@ export class ConversationMetrics {
       this.#turns.set(turnId, turn);
     }
     return turn;
+  }
+
+  #recordModelUsage(modelKey, recordProvider, usage) {
+    let entry = this.#models.get(modelKey);
+    if (!entry) {
+      entry = {
+        model: modelKey,
+        provider: recordProvider,
+        requests: 0,
+        inputTokens: 0,
+        cachedInputTokens: 0,
+        hasCachedInputTokens: false,
+        missingCachedInputTokens: false,
+        cacheWriteInputTokens: 0,
+        hasInvalidCacheWrite: false,
+        outputTokens: 0,
+        reasoningOutputTokens: 0,
+        totalTokens: 0,
+        allHaveTotalTokens: true,
+        invalidCache: false,
+      };
+      this.#models.set(modelKey, entry);
+    } else if (!entry.provider && recordProvider) {
+      entry.provider = recordProvider;
+    }
+
+    entry.requests += 1;
+    entry.inputTokens += usage.inputTokens;
+    entry.outputTokens += usage.outputTokens;
+    if (usage.invalidCache) {
+      entry.invalidCache = true;
+    }
+
+    if (usage.cachedInputTokens != null) {
+      entry.cachedInputTokens += usage.cachedInputTokens;
+      entry.hasCachedInputTokens = true;
+    } else {
+      entry.missingCachedInputTokens = true;
+    }
+
+    if (usage.cacheWriteInputTokens != null) {
+      entry.cacheWriteInputTokens += usage.cacheWriteInputTokens;
+    } else {
+      entry.hasInvalidCacheWrite = true;
+    }
+
+    if (usage.reasoningOutputTokens != null) {
+      entry.reasoningOutputTokens += usage.reasoningOutputTokens;
+    }
+
+    if (usage.totalTokens != null) {
+      entry.totalTokens += usage.totalTokens;
+    } else {
+      entry.allHaveTotalTokens = false;
+    }
   }
 
   setMetadata({ model = null, provider = null } = {}) {
@@ -426,26 +484,52 @@ export class ConversationMetrics {
         this.#model = payload.model;
       }
 
+      const prevThreadUsage = this.#threadUsage;
       const threadUsage = parseUsageBlock(payload.thread_token_usage);
       if (threadUsage) {
         this.#threadUsage = threadUsage;
       }
 
       const turnId = typeof payload.turn_id === "string" && payload.turn_id ? payload.turn_id : this.#currentTurnId;
+      const singleUsage = parseUsageBlock(payload.usage);
+      const parsedTurnUsage = parseUsageBlock(payload.turn_token_usage);
+      let prevTurnUsage = null;
+
       if (turnId) {
         const turn = this.#getOrCreateTurn(turnId);
         if (!this.#currentTurnId) {
           this.#currentTurnId = turnId;
         }
-        const turnUsage = parseUsageBlock(payload.turn_token_usage);
-        if (turnUsage) {
-          turn.turnUsage = turnUsage;
-        } else if (!turn.turnUsage) {
-          const singleUsage = parseUsageBlock(payload.usage);
-          if (singleUsage) {
-            turn.turnUsage = singleUsage;
-          }
+        prevTurnUsage = turn.turnUsage;
+        if (parsedTurnUsage) {
+          turn.turnUsage = parsedTurnUsage;
+        } else if (!turn.turnUsage && singleUsage) {
+          turn.turnUsage = singleUsage;
         }
+      }
+
+      let requestUsage = singleUsage;
+      if (!requestUsage && parsedTurnUsage) {
+        requestUsage = prevTurnUsage
+          ? (subtractUsageBlock(parsedTurnUsage, prevTurnUsage) ?? parsedTurnUsage)
+          : parsedTurnUsage;
+      }
+      if (!requestUsage && threadUsage) {
+        requestUsage = prevThreadUsage
+          ? (subtractUsageBlock(threadUsage, prevThreadUsage) ?? threadUsage)
+          : threadUsage;
+      }
+
+      if (requestUsage) {
+        const modelKey =
+          typeof payload.model === "string" && payload.model
+            ? payload.model
+            : (this.#model || "unknown");
+        const recordProvider =
+          typeof payload.model_provider === "string" && payload.model_provider
+            ? payload.model_provider
+            : (typeof payload.provider === "string" && payload.provider ? payload.provider : null);
+        this.#recordModelUsage(modelKey, recordProvider, requestUsage);
       }
       return;
     }
@@ -646,7 +730,52 @@ export class ConversationMetrics {
     const turnState = this.#currentTurnId ? this.#turns.get(this.#currentTurnId) : null;
     const turnUsage = turnState?.turnUsage ?? turnState?.legacyTurnUsage ?? null;
 
-    const hasUsage = sessionUsage !== null || turnUsage !== null;
+    const models = [];
+    for (const entry of this.#models.values()) {
+      const provider = entry.provider ?? this.#provider;
+      const modelUsage = {
+        inputTokens: entry.inputTokens,
+        cachedInputTokens:
+          entry.invalidCache || entry.missingCachedInputTokens || !entry.hasCachedInputTokens
+            ? null
+            : entry.cachedInputTokens,
+        cacheWriteInputTokens:
+          entry.invalidCache || entry.hasInvalidCacheWrite
+            ? null
+            : entry.cacheWriteInputTokens,
+        outputTokens: entry.outputTokens,
+        reasoningOutputTokens: entry.reasoningOutputTokens,
+        totalTokens: entry.allHaveTotalTokens ? entry.totalTokens : null,
+        invalidCache: entry.invalidCache,
+      };
+      const providerHint = [provider, entry.model].filter(Boolean).join(" ") || null;
+      const modelCache = computeCacheMetrics(modelUsage, providerHint);
+      const totalTokens = resolveTotalTokens(modelUsage, modelCache.providerStyle);
+
+      models.push({
+        model: entry.model,
+        provider,
+        requests: entry.requests,
+        inputTokens: entry.inputTokens,
+        cachedInputTokens: entry.cachedInputTokens,
+        cacheWriteInputTokens: entry.cacheWriteInputTokens,
+        outputTokens: entry.outputTokens,
+        reasoningOutputTokens: entry.reasoningOutputTokens,
+        totalTokens,
+        cacheHitRate: modelCache.cacheHitRate,
+        providerStyle: modelCache.providerStyle,
+        isCurrent: Boolean(this.#model && entry.model === this.#model),
+      });
+    }
+
+    models.sort((a, b) => {
+      const diff = (b.totalTokens ?? 0) - (a.totalTokens ?? 0);
+      if (diff !== 0) return diff;
+      if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
+      return b.requests - a.requests || a.model.localeCompare(b.model);
+    });
+
+    const hasUsage = sessionUsage !== null || turnUsage !== null || models.length > 0;
 
     // Session cache metrics
     const sessionCache = computeCacheMetrics(sessionUsage, this.#provider);
@@ -788,6 +917,7 @@ export class ConversationMetrics {
       provider: this.#provider,
       turn,
       session,
+      models,
       warnings: [...warnings],
     });
   }
