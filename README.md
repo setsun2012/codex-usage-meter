@@ -20,3 +20,11 @@
    - 纯本地只读，不发送网络请求。
    - 仓库内测试样本全部脱敏（不包含 API Key、令牌、真实用户名路径或私有对话正文）。
    - 当前为**私有仓库**，公开前需经隐私/密钥安检与开源协议推荐确认。
+
+## 运行环境与依赖说明
+
+- **`./runtime/node.exe`**：`mcp.json` 通过 `./runtime/node.exe --disable-warning=ExperimentalWarning ${PLUGIN_ROOT}/server/index.mjs` 启动本地 MCP 服务。该可执行文件由原 Codex 插件宿主/安装包提供，不包含在本仓库内；替换插件文件时请**务必保留原目录的 `runtime/`**。
+- **Node 版本要求**：需 Node.js `>= 22.13`（或支持 `node:sqlite` 的 `>= 22.5` 版本，本机原插件内置 `v22.23.5`）。
+- **日志目录变量**：默认读取 `~/.codex`；若设置了环境变量 `CODEX_HOME`，则优先使用 `$CODEX_HOME`。
+- **离线预览界面**：可直接用浏览器双击打开 `ui/preview.html` 切换 9 种样本状态、宽度（260–420px）与浅色/深色主题。
+- **运行测试**：在仓库根目录执行 `node --test`（零外部依赖，仅使用 Node 内置测试框架）。
