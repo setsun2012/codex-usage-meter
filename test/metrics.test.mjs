@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { cp, mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { access, cp, mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   ConversationMetrics,
@@ -22,6 +22,7 @@ import {
   RESOURCE_URI,
   TOOL_NAME,
   createMcpHandler,
+  loadPanelHtml,
 } from "../server/index.mjs";
 
 const REPO_ROOT = fileURLToPath(new URL("../", import.meta.url));
@@ -507,6 +508,196 @@ test("sessions.mjs resolves state_5.sqlite and falls back to thread_history_1.sq
   }
 });
 
+test("MF-2: unreadable or unopenable thread_history_1.sqlite degrades silently without losing rollout usage", async () => {
+  clearSessionCache();
+  const tempHome = await mkdtemp(join(tmpdir(), "codex-usage-meter-mf2-"));
+  try {
+    const sessionsDir = join(tempHome, "sessions", "2025", "12", "31");
+    await mkdir(sessionsDir, { recursive: true });
+    const threadId = "00000000-0000-4000-8000-000000000010";
+    const rolloutRel = join("sessions", "2025", "12", "31", "rollout-no-timing.jsonl");
+    await writeFile(
+      join(tempHome, rolloutRel),
+      [
+        JSON.stringify({
+          timestamp: "2025-12-31T10:00:00.000Z",
+          type: "session_meta",
+          payload: { id: threadId, model_provider: "openai" },
+        }),
+        JSON.stringify({
+          timestamp: "2025-12-31T10:01:00.000Z",
+          type: "token_usage_record",
+          payload: {
+            thread_id: threadId,
+            turn_id: "turn-only-usage",
+            model: "gpt-5.4",
+            turn_token_usage: {
+              input_tokens: 10000,
+              cached_input_tokens: 7500,
+              cache_write_input_tokens: 0,
+              output_tokens: 1200,
+              reasoning_output_tokens: 300,
+              total_tokens: 11200,
+            },
+            thread_token_usage: {
+              input_tokens: 10000,
+              cached_input_tokens: 7500,
+              cache_write_input_tokens: 0,
+              output_tokens: 1200,
+              reasoning_output_tokens: 300,
+              total_tokens: 11200,
+            },
+          },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const stateDb = new DatabaseSync(join(tempHome, "state_5.sqlite"));
+    stateDb.exec(`
+      CREATE TABLE threads (
+        id TEXT PRIMARY KEY,
+        rollout_path TEXT NOT NULL,
+        model TEXT,
+        model_provider TEXT
+      );
+    `);
+    stateDb
+      .prepare("INSERT INTO threads (id, rollout_path, model, model_provider) VALUES (?, ?, ?, ?)")
+      .run(threadId, rolloutRel, "gpt-5.4", "openai");
+    stateDb.close();
+
+    // Case 1: thread_history_1.sqlite is a directory so new DatabaseSync() itself throws SQLITE_CANTOPEN
+    const badHistoryPath = join(tempHome, "thread_history_1.sqlite");
+    await mkdir(badHistoryPath);
+    const usageWithDirDb = await conversationUsage(threadId, { codexHome: tempHome, bypassCache: true });
+    assert.equal(usageWithDirDb.status, "ok");
+    assert.equal(usageWithDirDb.turn.id, "turn-only-usage");
+    assert.equal(usageWithDirDb.turn.outputTokens, 1200);
+    assert.equal(usageWithDirDb.turn.cacheHitRate, 0.75);
+    assert.equal(usageWithDirDb.session.outputTokens, 1200);
+    assert.equal(usageWithDirDb.turn.overallTps, null);
+    assert.equal(usageWithDirDb.turn.overallTpsReason, "missing_timing");
+    assert.deepEqual(usageWithDirDb.warnings, []);
+
+    // Case 2: thread_history_1.sqlite is corrupted non-SQLite bytes
+    await rm(badHistoryPath, { recursive: true, force: true });
+    await writeFile(badHistoryPath, "corrupted-not-a-sqlite-database", "utf8");
+    const usageWithCorruptDb = await conversationUsage(threadId, { codexHome: tempHome, bypassCache: true });
+    assert.equal(usageWithCorruptDb.status, "ok");
+    assert.equal(usageWithCorruptDb.turn.outputTokens, 1200);
+    assert.equal(usageWithCorruptDb.turn.overallTpsReason, "missing_timing");
+    assert.deepEqual(usageWithCorruptDb.warnings, []);
+  } finally {
+    await rm(tempHome, { recursive: true, force: true });
+  }
+});
+
+test("MF-3: targetTurnId miss in thread_history_1.sqlite does not fall back to an older turn or emit false warning", async () => {
+  clearSessionCache();
+  const tempHome = await mkdtemp(join(tmpdir(), "codex-usage-meter-mf3-"));
+  try {
+    const sessionsDir = join(tempHome, "sessions", "2025", "12", "31");
+    await mkdir(sessionsDir, { recursive: true });
+    const threadId = "00000000-0000-4000-8000-000000000011";
+    const rolloutRel = join("sessions", "2025", "12", "31", "rollout-new-turn.jsonl");
+    await writeFile(
+      join(tempHome, rolloutRel),
+      [
+        JSON.stringify({
+          timestamp: "2025-12-31T10:00:00.000Z",
+          type: "session_meta",
+          payload: { id: threadId, model_provider: "openai" },
+        }),
+        JSON.stringify({
+          timestamp: "2025-12-31T10:05:00.000Z",
+          type: "token_usage_record",
+          payload: {
+            thread_id: threadId,
+            turn_id: "turn-new-2",
+            model: "gpt-5.4",
+            turn_token_usage: {
+              input_tokens: 5000,
+              cached_input_tokens: 4000,
+              cache_write_input_tokens: 0,
+              output_tokens: 600,
+              reasoning_output_tokens: 100,
+              total_tokens: 5600,
+            },
+            thread_token_usage: {
+              input_tokens: 15000,
+              cached_input_tokens: 12000,
+              cache_write_input_tokens: 0,
+              output_tokens: 1600,
+              reasoning_output_tokens: 300,
+              total_tokens: 16600,
+            },
+          },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const stateDb = new DatabaseSync(join(tempHome, "state_5.sqlite"));
+    stateDb.exec(`
+      CREATE TABLE threads (
+        id TEXT PRIMARY KEY,
+        rollout_path TEXT NOT NULL,
+        model TEXT,
+        model_provider TEXT
+      );
+    `);
+    stateDb
+      .prepare("INSERT INTO threads (id, rollout_path, model, model_provider) VALUES (?, ?, ?, ?)")
+      .run(threadId, rolloutRel, "gpt-5.4", "openai");
+    stateDb.close();
+
+    // thread_history_1.sqlite only has an older turn ("turn-old-1"), NOT "turn-new-2"
+    const historyDb = new DatabaseSync(join(tempHome, "thread_history_1.sqlite"));
+    historyDb.exec(`
+      CREATE TABLE thread_turns (
+        thread_id TEXT NOT NULL,
+        turn_id TEXT NOT NULL,
+        rollout_ordinal INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        started_at INTEGER,
+        completed_at INTEGER,
+        duration_ms INTEGER
+      );
+      CREATE TABLE thread_items (
+        thread_id TEXT NOT NULL,
+        turn_id TEXT NOT NULL,
+        item_id TEXT NOT NULL,
+        item_type TEXT NOT NULL,
+        started_at_ms INTEGER,
+        completed_at_ms INTEGER
+      );
+    `);
+    historyDb
+      .prepare("INSERT INTO thread_turns VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(threadId, "turn-old-1", 1, "completed", 1767175200, 1767175245, 45000);
+    historyDb
+      .prepare("INSERT INTO thread_items VALUES (?, ?, ?, ?, ?, ?)")
+      .run(threadId, "turn-old-1", "item-old-cmd", "commandExecution", 1767175210000, 1767175220000);
+    historyDb.close();
+
+    const usage = await conversationUsage(threadId, { codexHome: tempHome, bypassCache: true });
+    assert.equal(usage.status, "ok");
+    assert.equal(usage.turn.id, "turn-new-2");
+    assert.equal(usage.turn.durationMs, null);
+    assert.equal(usage.turn.nonModelDurationMs, null);
+    assert.equal(usage.turn.activeDurationMs, null);
+    assert.equal(usage.turn.overallTps, null);
+    assert.equal(usage.turn.overallTpsReason, "missing_timing");
+    assert.equal(usage.turn.activeTps, null);
+    assert.equal(usage.turn.activeTpsReason, "missing_timing");
+    assert.equal(usage.turn.outputTokens, 600);
+    assert.deepEqual(usage.warnings, []);
+  } finally {
+    await rm(tempHome, { recursive: true, force: true });
+  }
+});
+
 test("MCP stdio child process handles initialize, resources/read, and tools/call end-to-end", async () => {
   const tempHome = await mkdtemp(join(tmpdir(), "codex-usage-meter-stdio-"));
   try {
@@ -618,6 +809,9 @@ test("MCP server registers conversation_usage, UI resource, and returns structur
   const resRead = await handle({ id: 4, method: "resources/read", params: { uri: RESOURCE_URI } });
   assert.equal(resRead.result.contents[0].uri, RESOURCE_URI);
   assert.ok(resRead.result.contents[0].text.includes("<!doctype html>"));
+  assert.equal(resRead.result.contents[0].text.includes("/* panel.css */"), false);
+  assert.equal(resRead.result.contents[0].text.includes("/* panel.js */"), false);
+  assert.equal(resRead.result.contents[0].text.includes("__PANEL_VERSION__"), false);
 
   const callRes = await handle({
     id: 5,
@@ -632,9 +826,85 @@ test("MCP server registers conversation_usage, UI resource, and returns structur
   assert.equal(callRes.result.content.length, 1);
   assert.equal(callRes.result.content[0].type, "text");
   assert.deepEqual(JSON.parse(callRes.result.content[0].text), sampleResult);
+
+  // Reject non-plain-object or non-empty arguments with -32602
+  for (const invalidArgs of [[], null, "text", 123, true, { extra: 1 }]) {
+    const errRes = await handle({
+      id: 6,
+      method: "tools/call",
+      params: {
+        name: TOOL_NAME,
+        arguments: invalidArgs,
+        _meta: { thread_id: SAMPLE_THREAD_ID },
+      },
+    });
+    assert.equal(errRes.error?.code, -32602, `Expected -32602 for arguments=${JSON.stringify(invalidArgs)}`);
+  }
+
+  // Omitted arguments (undefined) is accepted
+  const omittedArgsRes = await handle({
+    id: 7,
+    method: "tools/call",
+    params: {
+      name: TOOL_NAME,
+      _meta: { thread_id: SAMPLE_THREAD_ID },
+    },
+  });
+  assert.deepEqual(omittedArgsRes.result.structuredContent, sampleResult);
 });
 
-test("security audit: server/ has no network calls and fixture has no sensitive data", async () => {
+test("resources/read replaces panel.css, panel.js, and __PANEL_VERSION__ placeholders and retries after failure", async () => {
+  const tempUi = await mkdtemp(join(tmpdir(), "codex-usage-meter-ui-"));
+  try {
+    await writeFile(
+      join(tempUi, "panel.html"),
+      "<!doctype html><html><head><style>/* panel.css */</style></head><body><script>/* panel.js */</script></body></html>",
+      "utf8",
+    );
+    await writeFile(join(tempUi, "panel.css"), ".meter-card { font-weight: 600; }", "utf8");
+    await writeFile(join(tempUi, "panel.js"), 'const PANEL_VERSION = "__PANEL_VERSION__";', "utf8");
+
+    const uiUrl = pathToFileURL(`${tempUi}${sep}`);
+    const handle = createMcpHandler({
+      version: "0.3.0",
+      getHtml: () => loadPanelHtml("0.3.0", uiUrl),
+    });
+
+    const readRes = await handle({ id: 1, method: "resources/read", params: { uri: RESOURCE_URI } });
+    const html = readRes.result.contents[0].text;
+    assert.equal(html.includes("/* panel.css */"), false);
+    assert.equal(html.includes("/* panel.js */"), false);
+    assert.equal(html.includes("__PANEL_VERSION__"), false);
+    assert.ok(html.includes(".meter-card { font-weight: 600; }"));
+    assert.ok(html.includes('const PANEL_VERSION = "0.3.0";'));
+
+    // Verify replacement callback safely handles $-patterns in version string
+    const specialHtml = await loadPanelHtml("0.3.0-$&", uiUrl);
+    assert.ok(specialHtml.includes('const PANEL_VERSION = "0.3.0-$&";'));
+    assert.equal(specialHtml.includes("__PANEL_VERSION__"), false);
+
+    // Verify cachedHtmlPromise is cleared on failure so subsequent reads can retry
+    let attempts = 0;
+    const retryHandle = createMcpHandler({
+      getHtml: async () => {
+        attempts += 1;
+        if (attempts === 1) throw new Error("transient read failure");
+        return loadPanelHtml("0.3.0", uiUrl);
+      },
+    });
+    await assert.rejects(
+      retryHandle({ id: 2, method: "resources/read", params: { uri: RESOURCE_URI } }),
+      /transient read failure/,
+    );
+    const retryRes = await retryHandle({ id: 3, method: "resources/read", params: { uri: RESOURCE_URI } });
+    assert.equal(attempts, 2);
+    assert.ok(retryRes.result.contents[0].text.includes('const PANEL_VERSION = "0.3.0";'));
+  } finally {
+    await rm(tempUi, { recursive: true, force: true });
+  }
+});
+
+test("security audit: server/ and ui/ (when present) have no network calls and fixture has no sensitive data", async () => {
   async function collectFiles(dir) {
     const entries = await readdir(dir, { withFileTypes: true });
     const files = [];
@@ -651,6 +921,10 @@ test("security audit: server/ has no network calls and fixture has no sensitive 
 
   const forbiddenNetworkPatterns = [
     "fetch(",
+    "XMLHttpRequest",
+    "WebSocket(",
+    "EventSource(",
+    "sendBeacon(",
     "node:http",
     "node:https",
     "node:net",
@@ -665,9 +939,22 @@ test("security audit: server/ has no network calls and fixture has no sensitive 
     "from 'tls'",
   ];
 
-  const serverFiles = await collectFiles(join(REPO_ROOT, "server"));
-  assert.ok(serverFiles.length >= 3);
-  for (const filePath of serverFiles) {
+  const auditFiles = await collectFiles(join(REPO_ROOT, "server"));
+  assert.ok(auditFiles.length >= 3);
+
+  const uiDir = join(REPO_ROOT, "ui");
+  let hasUiDir = false;
+  try {
+    await access(uiDir);
+    hasUiDir = true;
+  } catch {
+    hasUiDir = false;
+  }
+  if (hasUiDir) {
+    auditFiles.push(...(await collectFiles(uiDir)));
+  }
+
+  for (const filePath of auditFiles) {
     const source = await readFile(filePath, "utf8");
     for (const pattern of forbiddenNetworkPatterns) {
       assert.equal(

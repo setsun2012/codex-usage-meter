@@ -23,6 +23,7 @@ const RELEVANT_RECORD_MARKERS = [
 const MAX_HEADER_BYTES = 1024 * 1024;
 const READ_CHUNK_BYTES = 128 * 1024;
 const MAX_CACHED_SESSIONS = 8;
+const SQLITE_TIMEOUT_MS = 1000;
 
 const cachedSessions = new Map();
 const pendingReads = new Map();
@@ -48,8 +49,9 @@ async function lookupStateThread(codexHome, threadId) {
   const dbPath = join(codexHome, "state_5.sqlite");
   if (!(await fileExists(dbPath))) return null;
 
-  const database = new DatabaseSync(dbPath, { readOnly: true });
+  let database = null;
   try {
+    database = new DatabaseSync(dbPath, { readOnly: true, timeout: SQLITE_TIMEOUT_MS });
     const cols = new Set(
       database
         .prepare("SELECT name FROM pragma_table_info('threads')")
@@ -67,7 +69,7 @@ async function lookupStateThread(codexHome, threadId) {
       .prepare(`SELECT ${selectCols.join(", ")} FROM threads WHERE id = ?`)
       .get(threadId) ?? null;
   } finally {
-    database.close();
+    if (database) database.close();
   }
 }
 
@@ -75,8 +77,9 @@ async function lookupThreadHistory(codexHome, threadId, targetTurnId = null) {
   const dbPath = join(codexHome, "thread_history_1.sqlite");
   if (!(await fileExists(dbPath))) return null;
 
-  const database = new DatabaseSync(dbPath, { readOnly: true });
+  let database = null;
   try {
+    database = new DatabaseSync(dbPath, { readOnly: true, timeout: SQLITE_TIMEOUT_MS });
     const turnTables = new Set(
       database
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -85,21 +88,17 @@ async function lookupThreadHistory(codexHome, threadId, targetTurnId = null) {
     );
     if (!turnTables.has("thread_turns")) return null;
 
-    let turnRow = null;
-    if (targetTurnId) {
-      turnRow = database
-        .prepare(
-          "SELECT turn_id, status, started_at, completed_at, duration_ms FROM thread_turns WHERE thread_id = ? AND turn_id = ? LIMIT 1",
-        )
-        .get(threadId, targetTurnId) ?? null;
-    }
-    if (!turnRow) {
-      turnRow = database
-        .prepare(
-          "SELECT turn_id, status, started_at, completed_at, duration_ms FROM thread_turns WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT 1",
-        )
-        .get(threadId) ?? null;
-    }
+    const turnRow = targetTurnId
+      ? (database
+          .prepare(
+            "SELECT turn_id, status, started_at, completed_at, duration_ms FROM thread_turns WHERE thread_id = ? AND turn_id = ? LIMIT 1",
+          )
+          .get(threadId, targetTurnId) ?? null)
+      : (database
+          .prepare(
+            "SELECT turn_id, status, started_at, completed_at, duration_ms FROM thread_turns WHERE thread_id = ? ORDER BY rollout_ordinal DESC LIMIT 1",
+          )
+          .get(threadId) ?? null);
     if (!turnRow) return null;
 
     const nonModelIntervals = [];
@@ -127,7 +126,7 @@ async function lookupThreadHistory(codexHome, threadId, targetTurnId = null) {
   } catch {
     return null;
   } finally {
-    database.close();
+    if (database) database.close();
   }
 }
 

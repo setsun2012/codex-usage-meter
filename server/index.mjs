@@ -39,8 +39,7 @@ function buildFallbackHtml(version) {
   ].join("");
 }
 
-async function loadPanelHtml(version) {
-  const uiDir = new URL("../ui/", import.meta.url);
+export async function loadPanelHtml(version, uiDir = new URL("../ui/", import.meta.url)) {
   try {
     const [layout, styles, script] = await Promise.all(
       ["panel.html", "panel.css", "panel.js"].map(name =>
@@ -50,7 +49,7 @@ async function loadPanelHtml(version) {
     return layout
       .replace("/* panel.css */", () => styles)
       .replace("/* panel.js */", () =>
-        script.replace('"__PANEL_VERSION__"', JSON.stringify(version)),
+        script.replace('"__PANEL_VERSION__"', () => JSON.stringify(version)),
       );
   } catch (error) {
     if (error.code === "ENOENT") {
@@ -58,6 +57,14 @@ async function loadPanelHtml(version) {
     }
     throw error;
   }
+}
+
+function isValidEmptyArguments(args) {
+  if (args === undefined) return true;
+  if (args === null || typeof args !== "object" || Array.isArray(args)) return false;
+  const proto = Object.getPrototypeOf(args);
+  if (proto !== Object.prototype && proto !== null) return false;
+  return Object.keys(args).length === 0;
 }
 
 export function createMcpHandler({
@@ -131,7 +138,12 @@ export function createMcpHandler({
           return { id, error: { code: -32002, message: "Unknown resource" } };
         }
         if (!cachedHtmlPromise) {
-          cachedHtmlPromise = getHtml();
+          cachedHtmlPromise = Promise.resolve()
+            .then(() => getHtml())
+            .catch(error => {
+              cachedHtmlPromise = null;
+              throw error;
+            });
         }
         const text = await cachedHtmlPromise;
         return {
@@ -150,7 +162,7 @@ export function createMcpHandler({
       }
 
       case "tools/call": {
-        if (params?.name !== TOOL_NAME || Object.keys(params.arguments ?? {}).length > 0) {
+        if (params?.name !== TOOL_NAME || !isValidEmptyArguments(params.arguments)) {
           return { id, error: { code: -32602, message: "Unknown tool or invalid arguments" } };
         }
         const threadId = params._meta?.thread_id ?? params._meta?.threadId;
