@@ -1,0 +1,15 @@
+{
+  "name": "codex-usage-meter",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "description": "Local read-only MCP App for Codex usage metrics with dual-metric output speed, cache hit rate, and reasoning token breakdown.",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning server/index.mjs",
+    "test": "node --test"
+  },
+  "dependencies": {}
+}
