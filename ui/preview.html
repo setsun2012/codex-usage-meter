@@ -1,0 +1,834 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>codex-usage-meter 本地预览</title>
+  <link rel="stylesheet" href="./panel.css">
+  <style>
+    :root {
+      --preview-page-bg: #f3f5f8;
+      --preview-surface: #ffffff;
+      --preview-frame-bg: #ffffff;
+      --preview-border: rgba(15, 23, 42, 0.12);
+      --preview-text: #17191c;
+      --preview-muted: #5b6270;
+      --preview-active-bg: #2563eb;
+      --preview-active-text: #ffffff;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        --preview-page-bg: #111318;
+        --preview-surface: #181b22;
+        --preview-frame-bg: #161920;
+        --preview-border: rgba(255, 255, 255, 0.12);
+        --preview-text: #eceff4;
+        --preview-muted: #9aa4b2;
+        --preview-active-bg: #3b82f6;
+        --preview-active-text: #ffffff;
+      }
+    }
+
+    html[data-theme="light"] {
+      --preview-page-bg: #f3f5f8;
+      --preview-surface: #ffffff;
+      --preview-frame-bg: #ffffff;
+      --preview-border: rgba(15, 23, 42, 0.12);
+      --preview-text: #17191c;
+      --preview-muted: #5b6270;
+      --preview-active-bg: #2563eb;
+      --preview-active-text: #ffffff;
+    }
+
+    html[data-theme="dark"] {
+      --preview-page-bg: #111318;
+      --preview-surface: #181b22;
+      --preview-frame-bg: #161920;
+      --preview-border: rgba(255, 255, 255, 0.12);
+      --preview-text: #eceff4;
+      --preview-muted: #9aa4b2;
+      --preview-active-bg: #3b82f6;
+      --preview-active-text: #ffffff;
+    }
+
+    body {
+      background: var(--preview-page-bg);
+      color: var(--preview-text);
+      padding: 20px 16px 36px;
+    }
+
+    .preview-shell {
+      max-width: 960px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .preview-header {
+      background: var(--preview-surface);
+      border: 1px solid var(--preview-border);
+      border-radius: 14px;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .preview-top {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .preview-title {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 650;
+    }
+
+    .preview-subtitle {
+      margin: 0;
+      font-size: 12px;
+      color: var(--preview-muted);
+    }
+
+    .control-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .control-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--preview-muted);
+      min-width: 60px;
+    }
+
+    .btn-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .preview-btn {
+      appearance: none;
+      border: 1px solid var(--preview-border);
+      background: transparent;
+      color: var(--preview-text);
+      border-radius: 8px;
+      padding: 5px 10px;
+      font-size: 12px;
+      font-family: inherit;
+      cursor: pointer;
+      transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+    }
+
+    .preview-btn:hover {
+      border-color: var(--preview-active-bg);
+    }
+
+    .preview-btn.is-active {
+      background: var(--preview-active-bg);
+      border-color: var(--preview-active-bg);
+      color: var(--preview-active-text);
+    }
+
+    .preview-stage {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .stage-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      font-size: 12px;
+      color: var(--preview-muted);
+    }
+
+    .overflow-pill {
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      border: 1px solid var(--preview-border);
+      background: var(--preview-surface);
+    }
+
+    .overflow-pill.has-overflow {
+      color: #dc2626;
+      border-color: rgba(220, 38, 38, 0.4);
+    }
+
+    .preview-frame {
+      width: 320px;
+      max-width: 100%;
+      background: var(--preview-frame-bg);
+      border: 1px solid var(--preview-border);
+      border-radius: 14px;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.08);
+      overflow: hidden;
+      transition: width 160ms ease;
+    }
+
+    .preview-frame-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--preview-border);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--preview-muted);
+    }
+
+    .preview-json-details {
+      width: 100%;
+      max-width: 680px;
+      background: var(--preview-surface);
+      border: 1px solid var(--preview-border);
+      border-radius: 12px;
+      padding: 10px 14px;
+      font-size: 12px;
+    }
+
+    .preview-json-details summary {
+      cursor: pointer;
+      font-weight: 600;
+      color: var(--preview-muted);
+    }
+
+    .preview-json-pre {
+      margin: 10px 0 0;
+      padding: 10px;
+      border-radius: 8px;
+      background: rgba(127, 127, 127, 0.08);
+      overflow-x: auto;
+      font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+      font-size: 11.5px;
+      line-height: 1.45;
+    }
+  </style>
+</head>
+<body>
+  <div class="preview-shell">
+    <header class="preview-header">
+      <div class="preview-top">
+        <h1 class="preview-title">codex-usage-meter 侧边栏离线预览</h1>
+        <p class="preview-subtitle">纯本地脱敏样本 · 直接加载 panel.css 与 panel.js</p>
+      </div>
+
+      <div class="control-row">
+        <span class="control-label">样本状态</span>
+        <div id="scenario-buttons" class="btn-group"></div>
+      </div>
+
+      <div class="control-row">
+        <span class="control-label">侧栏宽度</span>
+        <div id="width-buttons" class="btn-group">
+          <button type="button" class="preview-btn" data-width="260">260px（极窄）</button>
+          <button type="button" class="preview-btn is-active" data-width="320">320px（标准）</button>
+          <button type="button" class="preview-btn" data-width="380">380px（舒适）</button>
+          <button type="button" class="preview-btn" data-width="420">420px（较宽）</button>
+        </div>
+      </div>
+
+      <div class="control-row">
+        <span class="control-label">界面主题</span>
+        <div id="theme-buttons" class="btn-group">
+          <button type="button" class="preview-btn is-active" data-theme="system">跟随系统</button>
+          <button type="button" class="preview-btn" data-theme="light">浅色</button>
+          <button type="button" class="preview-btn" data-theme="dark">深色</button>
+        </div>
+      </div>
+    </header>
+
+    <section class="preview-stage" aria-label="模拟侧边栏容器">
+      <div class="stage-meta">
+        <span id="scenario-caption"></span>
+        <span id="overflow-status" class="overflow-pill">检测中…</span>
+      </div>
+
+      <div id="preview-frame" class="preview-frame">
+        <div class="preview-frame-bar">
+          <span>模型用量</span>
+          <span id="frame-width-label">320px</span>
+        </div>
+
+        <main id="panel-root" class="usage-panel" aria-label="模型用量">
+          <section id="warnings" class="notice-banner notice-warning" aria-label="提示信息" hidden>
+            <span class="notice-icon" aria-hidden="true">!</span>
+            <ul id="warnings-list" class="warnings-list"></ul>
+          </section>
+
+          <div id="notice" class="notice-banner notice-info" role="status" hidden></div>
+
+          <section id="empty-state" class="empty-card" aria-live="polite">
+            <div class="empty-badge" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 19h16"></path>
+                <path d="M7 15v-4"></path>
+                <path d="M12 15V7"></path>
+                <path d="M17 15v-2"></path>
+              </svg>
+            </div>
+            <h2 id="empty-title" class="empty-title">正在读取用量</h2>
+            <p id="empty-desc" class="empty-desc">正在读取当前对话的本地用量统计…</p>
+          </section>
+
+          <div id="content" class="panel-sections" hidden>
+            <section class="card" aria-labelledby="turn-heading">
+              <div class="card-header">
+                <h2 id="turn-heading" class="card-title">本轮</h2>
+                <span id="turn-state" class="state-pill" hidden></span>
+              </div>
+
+              <div class="speed-grid">
+                <article class="kpi-box" aria-label="整轮平均速度">
+                  <div class="kpi-label">整轮平均</div>
+                  <div class="kpi-value-row">
+                    <span id="turn-overall-tps" class="kpi-value">—</span>
+                    <span id="turn-overall-unit" class="kpi-unit" hidden>tok/s</span>
+                  </div>
+                  <p id="turn-overall-reason" class="kpi-reason" hidden></p>
+                  <p class="kpi-hint">总输出 ÷ 整轮总用时</p>
+                </article>
+
+                <article class="kpi-box" aria-label="活跃平均速度">
+                  <div class="kpi-label">活跃平均</div>
+                  <div class="kpi-value-row">
+                    <span id="turn-active-tps" class="kpi-value">—</span>
+                    <span id="turn-active-unit" class="kpi-unit" hidden>tok/s</span>
+                  </div>
+                  <p id="turn-active-reason" class="kpi-reason" hidden></p>
+                  <p class="kpi-hint">扣除工具执行/压缩等待</p>
+                </article>
+              </div>
+
+              <div class="timing-block">
+                <div class="timing-grid">
+                  <div class="timing-item">
+                    <span class="timing-label">本轮总用时</span>
+                    <span id="turn-duration" class="timing-value">—</span>
+                  </div>
+                  <div class="timing-item">
+                    <span class="timing-label" title="从发出请求到看到第一个字的时间 (TTFT)">首字等待</span>
+                    <span id="turn-ttft" class="timing-value">—</span>
+                  </div>
+                </div>
+                <p id="turn-wait-note" class="sub-note timing-note" hidden></p>
+              </div>
+
+              <div class="cache-block">
+                <div class="rate-header">
+                  <span class="metric-label">本轮缓存命中率</span>
+                  <span id="turn-cache-rate" class="rate-value">—</span>
+                </div>
+                <div class="meter-track" aria-hidden="true">
+                  <div id="turn-cache-bar" class="meter-fill"></div>
+                </div>
+                <p id="turn-cache-note" class="sub-note">复用已缓存上下文的比例</p>
+              </div>
+
+              <dl class="metrics-list">
+                <div class="metric-row">
+                  <dt class="metric-term">
+                    <span class="metric-label">本轮输入</span>
+                    <span id="turn-cached-note" class="metric-sub" hidden></span>
+                  </dt>
+                  <dd id="turn-input" class="metric-value">—</dd>
+                </div>
+                <div class="metric-row">
+                  <dt class="metric-term">
+                    <span class="metric-label">本轮输出</span>
+                  </dt>
+                  <dd id="turn-output" class="metric-value">—</dd>
+                </div>
+                <div class="metric-row">
+                  <dt class="metric-term">
+                    <span class="metric-label">推理 token</span>
+                    <span class="metric-sub">模型打草稿消耗</span>
+                  </dt>
+                  <dd id="turn-reasoning" class="metric-value">—</dd>
+                </div>
+                <div id="turn-cache-write-row" class="metric-row" hidden>
+                  <dt class="metric-term">
+                    <span class="metric-label">缓存写入</span>
+                    <span class="metric-sub">本次新写入缓存</span>
+                  </dt>
+                  <dd id="turn-cache-write" class="metric-value">—</dd>
+                </div>
+              </dl>
+            </section>
+
+            <section class="card" aria-labelledby="session-heading">
+              <div class="card-header">
+                <h2 id="session-heading" class="card-title">会话累计</h2>
+                <span id="session-style-pill" class="state-pill state-pill-subtle" hidden></span>
+              </div>
+
+              <div class="total-block">
+                <div class="kpi-label">累计处理总量</div>
+                <div class="kpi-value-row">
+                  <span id="session-total" class="total-value">—</span>
+                  <span id="session-total-unit" class="kpi-unit" hidden>tok</span>
+                </div>
+                <p id="session-total-note" class="sub-note">含每步重复发送的上下文（非对话本身字数）</p>
+              </div>
+
+              <div class="cache-block">
+                <div class="rate-header">
+                  <span class="metric-label">累计缓存命中率</span>
+                  <span id="session-cache-rate" class="rate-value">—</span>
+                </div>
+                <div class="meter-track" aria-hidden="true">
+                  <div id="session-cache-bar" class="meter-fill"></div>
+                </div>
+                <p id="session-cache-note" class="sub-note">历史上下文命中缓存的累计比例</p>
+              </div>
+
+              <dl class="metrics-list">
+                <div class="metric-row">
+                  <dt class="metric-term">
+                    <span class="metric-label">累计输入</span>
+                    <span id="session-cached-note" class="metric-sub" hidden></span>
+                  </dt>
+                  <dd id="session-input" class="metric-value">—</dd>
+                </div>
+                <div class="metric-row">
+                  <dt class="metric-term">
+                    <span class="metric-label">累计输出</span>
+                  </dt>
+                  <dd id="session-output" class="metric-value">—</dd>
+                </div>
+                <div class="metric-row">
+                  <dt class="metric-term">
+                    <span class="metric-label">推理 token</span>
+                    <span class="metric-sub">模型打草稿消耗</span>
+                  </dt>
+                  <dd id="session-reasoning" class="metric-value">—</dd>
+                </div>
+                <div id="session-cache-write-row" class="metric-row" hidden>
+                  <dt class="metric-term">
+                    <span class="metric-label">缓存写入</span>
+                    <span class="metric-sub">累计新写入缓存</span>
+                  </dt>
+                  <dd id="session-cache-write" class="metric-value">—</dd>
+                </div>
+              </dl>
+            </section>
+          </div>
+
+          <footer class="panel-footer">
+            <div id="meta-tags" class="meta-tags">
+              <span id="model-tag" class="meta-pill" hidden></span>
+              <span id="provider-tag" class="meta-pill" hidden></span>
+            </div>
+            <span id="version-tag" class="version-text">v0.3.0</span>
+          </footer>
+        </main>
+      </div>
+
+      <details class="preview-json-details">
+        <summary>查看当前样本返回载荷（脱敏 JSON）</summary>
+        <pre id="payload-preview" class="preview-json-pre"></pre>
+      </details>
+    </section>
+  </div>
+
+  <script>
+    window.__CODEX_USAGE_PREVIEW__ = true;
+  </script>
+  <script src="./panel.js"></script>
+  <script>
+    (() => {
+      const SCENARIOS = [
+        {
+          id: "normal",
+          label: "正常双口径",
+          caption: "已完成的典型长任务：展示双口径速度、用时拆分、缓存命中与单列推理 token（缓存写入为 0 自动隐藏）",
+          transport: "structuredContent",
+          payload: {
+            version: "0.3.0",
+            status: "ok",
+            message: null,
+            threadId: "thr_demo_sanitized_01",
+            model: "gpt-5.4",
+            provider: "openai",
+            turn: {
+              id: "turn_demo_01",
+              inProgress: false,
+              durationMs: 3147478,
+              activeDurationMs: 2049660,
+              nonModelDurationMs: 1097818,
+              ttftMs: 72289,
+              overallTps: 20.5,
+              overallTpsReason: "ok",
+              activeTps: 31.4,
+              activeTpsReason: "ok",
+              inputTokens: 10656105,
+              cachedInputTokens: 8195442,
+              cacheWriteInputTokens: 0,
+              outputTokens: 64399,
+              reasoningOutputTokens: 12759,
+              totalTokens: 10720504,
+              cacheHitRate: 0.7691,
+              cacheRateNote: "本轮按 token 加权",
+            },
+            session: {
+              inputTokens: 21274688,
+              cachedInputTokens: 17429143,
+              cacheWriteInputTokens: 0,
+              outputTokens: 111193,
+              reasoningOutputTokens: 22080,
+              totalTokens: 21385881,
+              cacheHitRate: 0.8192,
+              cacheRateNote: "累计含每步重复发送的上下文",
+              providerStyle: "openai_inclusive",
+            },
+            warnings: [],
+          },
+        },
+        {
+          id: "in_progress",
+          label: "生成中（实时）",
+          caption: "正在进行的轮次：显示绿色实时状态，并验证 content[0].text JSON 回退解析路径",
+          transport: "contentTextFallback",
+          payload: {
+            version: "0.3.0",
+            status: "ok",
+            message: null,
+            threadId: "thr_demo_sanitized_02",
+            model: "gpt-5.4-mini",
+            provider: "openai",
+            turn: {
+              id: "turn_demo_02",
+              inProgress: true,
+              durationMs: 42600,
+              activeDurationMs: 36100,
+              nonModelDurationMs: 6500,
+              ttftMs: 1850,
+              overallTps: 44.2,
+              overallTpsReason: "ok",
+              activeTps: 52.1,
+              activeTpsReason: "ok",
+              inputTokens: 148200,
+              cachedInputTokens: 119600,
+              cacheWriteInputTokens: 0,
+              outputTokens: 1882,
+              reasoningOutputTokens: 610,
+              totalTokens: 150082,
+              cacheHitRate: 0.807,
+              cacheRateNote: "本轮按 token 加权",
+            },
+            session: {
+              inputTokens: 982400,
+              cachedInputTokens: 785920,
+              cacheWriteInputTokens: 0,
+              outputTokens: 14220,
+              reasoningOutputTokens: 3910,
+              totalTokens: 996620,
+              cacheHitRate: 0.8,
+              cacheRateNote: "累计含每步重复发送的上下文",
+              providerStyle: "openai_inclusive",
+            },
+            warnings: [],
+          },
+        },
+        {
+          id: "intercept_short",
+          label: "严格拦截（短样本/TTFT）",
+          caption: "防爆表拦截：速度严格显示 —，并给出中文原因（too_short / below_ttft）与轻量警告条",
+          transport: "structuredContent",
+          payload: {
+            version: "0.3.0",
+            status: "ok",
+            message: null,
+            threadId: "thr_demo_sanitized_03",
+            model: "gpt-5.4",
+            provider: "openai",
+            turn: {
+              id: "turn_demo_03",
+              inProgress: false,
+              durationMs: 680,
+              activeDurationMs: 520,
+              nonModelDurationMs: 160,
+              ttftMs: 610,
+              overallTps: null,
+              overallTpsReason: "too_short",
+              activeTps: null,
+              activeTpsReason: "below_ttft",
+              inputTokens: 18400,
+              cachedInputTokens: 14200,
+              cacheWriteInputTokens: 0,
+              outputTokens: 320,
+              reasoningOutputTokens: 48,
+              totalTokens: 18720,
+              cacheHitRate: 0.7717,
+              cacheRateNote: "本轮按 token 加权",
+            },
+            session: {
+              inputTokens: 184000,
+              cachedInputTokens: 138000,
+              cacheWriteInputTokens: 0,
+              outputTokens: 4120,
+              reasoningOutputTokens: 890,
+              totalTokens: 188120,
+              cacheHitRate: 0.75,
+              cacheRateNote: "累计含每步重复发送的上下文",
+              providerStyle: "openai_inclusive",
+            },
+            warnings: [
+              "本轮持续时间不足 1 秒，为避免速度虚高已隐藏数值。",
+            ],
+          },
+        },
+        {
+          id: "intercept_timing",
+          label: "严格拦截（缺计时/无输出）",
+          caption: "覆盖另外两种拦截原因：missing_timing（缺少整轮计时）与 no_output（暂无输出）",
+          transport: "structuredContent",
+          payload: {
+            version: "0.3.0",
+            status: "ok",
+            message: null,
+            threadId: "thr_demo_sanitized_04",
+            model: "gpt-5.4",
+            provider: "openai",
+            turn: {
+              id: "turn_demo_04",
+              inProgress: true,
+              durationMs: null,
+              activeDurationMs: null,
+              nonModelDurationMs: 0,
+              ttftMs: null,
+              overallTps: null,
+              overallTpsReason: "missing_timing",
+              activeTps: null,
+              activeTpsReason: "no_output",
+              inputTokens: 25600,
+              cachedInputTokens: 0,
+              cacheWriteInputTokens: 0,
+              outputTokens: 0,
+              reasoningOutputTokens: 0,
+              totalTokens: 25600,
+              cacheHitRate: 0,
+              cacheRateNote: "本轮按 token 加权",
+            },
+            session: {
+              inputTokens: 25600,
+              cachedInputTokens: 0,
+              cacheWriteInputTokens: 0,
+              outputTokens: 0,
+              reasoningOutputTokens: 0,
+              totalTokens: 25600,
+              cacheHitRate: 0,
+              cacheRateNote: "累计含每步重复发送的上下文",
+              providerStyle: "openai_inclusive",
+            },
+            warnings: [
+              "本地日志缺少本轮开始时间，暂时无法计算整轮速度。",
+            ],
+          },
+        },
+        {
+          id: "cache_write",
+          label: "含缓存写入（>0）",
+          caption: "Anthropic 风格供应商样本：当 cacheWriteInputTokens > 0 时，本轮与累计均显式展示「缓存写入」行",
+          transport: "structuredContent",
+          payload: {
+            version: "0.3.0",
+            status: "ok",
+            message: null,
+            threadId: "thr_demo_sanitized_05",
+            model: "claude-sonnet-4-6",
+            provider: "anthropic",
+            turn: {
+              id: "turn_demo_05",
+              inProgress: false,
+              durationMs: 184200,
+              activeDurationMs: 141500,
+              nonModelDurationMs: 42700,
+              ttftMs: 4230,
+              overallTps: 26.8,
+              overallTpsReason: "ok",
+              activeTps: 34.9,
+              activeTpsReason: "ok",
+              inputTokens: 162400,
+              cachedInputTokens: 112800,
+              cacheWriteInputTokens: 34600,
+              outputTokens: 4938,
+              reasoningOutputTokens: 1420,
+              totalTokens: 167338,
+              cacheHitRate: 0.6946,
+              cacheRateNote: "本轮按含缓存读取与写入的总输入计算",
+            },
+            session: {
+              inputTokens: 1482000,
+              cachedInputTokens: 1142000,
+              cacheWriteInputTokens: 196500,
+              outputTokens: 38420,
+              reasoningOutputTokens: 9810,
+              totalTokens: 1520420,
+              cacheHitRate: 0.7706,
+              cacheRateNote: "累计含每步重复发送的上下文",
+              providerStyle: "anthropic_exclusive",
+            },
+            warnings: [
+              "当前供应商将缓存写入单独计费，已在明细中单列「缓存写入」。",
+            ],
+          },
+        },
+        {
+          id: "empty_no_thread",
+          label: "空状态：未关联对话",
+          caption: "status = no_thread 时的中文引导界面",
+          transport: "structuredContent",
+          payload: {
+            version: "0.3.0",
+            status: "no_thread",
+            message: null,
+            threadId: null,
+            model: null,
+            provider: null,
+            turn: null,
+            session: null,
+            warnings: [],
+          },
+        },
+        {
+          id: "empty_not_found",
+          label: "空状态：未找到记录",
+          caption: "status = not_found 时的友好提示",
+          transport: "structuredContent",
+          payload: {
+            version: "0.3.0",
+            status: "not_found",
+            message: "尚未在本地记录中找到该对话，发送一条消息后会自动同步。",
+            threadId: "thr_demo_new",
+            model: null,
+            provider: null,
+            turn: null,
+            session: null,
+            warnings: [],
+          },
+        },
+        {
+          id: "empty_data",
+          label: "空状态：暂无用量",
+          caption: "status = empty 时的友好提示",
+          transport: "structuredContent",
+          payload: {
+            version: "0.3.0",
+            status: "empty",
+            message: null,
+            threadId: "thr_demo_empty",
+            model: "gpt-5.4",
+            provider: "openai",
+            turn: null,
+            session: null,
+            warnings: [],
+          },
+        },
+        {
+          id: "empty_error",
+          label: "异常：读取失败",
+          caption: "status = error 时的友好中文提示与警告",
+          transport: "structuredContent",
+          payload: {
+            version: "0.3.0",
+            status: "error",
+            message: "本地会话数据库暂时繁忙，系统会在 2 秒后自动重试。",
+            threadId: "thr_demo_err",
+            model: null,
+            provider: null,
+            turn: null,
+            session: null,
+            warnings: ["SQLite 文件当前被占用，已跳过本次读取。"],
+          },
+        },
+      ];
+
+      const scenarioButtons = document.getElementById("scenario-buttons");
+      const widthButtons = document.getElementById("width-buttons");
+      const themeButtons = document.getElementById("theme-buttons");
+      const previewFrame = document.getElementById("preview-frame");
+      const frameWidthLabel = document.getElementById("frame-width-label");
+      const scenarioCaption = document.getElementById("scenario-caption");
+      const overflowStatus = document.getElementById("overflow-status");
+      const payloadPreview = document.getElementById("payload-preview");
+      const panelRoot = document.getElementById("panel-root");
+
+      function checkOverflow() {
+        requestAnimationFrame(() => {
+          const overflow = panelRoot.scrollWidth > panelRoot.clientWidth + 1;
+          overflowStatus.textContent = overflow
+            ? `检测到横向溢出 (${panelRoot.scrollWidth}px > ${panelRoot.clientWidth}px)`
+            : `横向无溢出 (${panelRoot.clientWidth}px)`;
+          overflowStatus.classList.toggle("has-overflow", overflow);
+        });
+      }
+
+      function selectScenario(id) {
+        const scenario = SCENARIOS.find(item => item.id === id) || SCENARIOS[0];
+        for (const btn of scenarioButtons.querySelectorAll("button")) {
+          btn.classList.toggle("is-active", btn.dataset.scenario === scenario.id);
+        }
+        scenarioCaption.textContent = scenario.caption;
+        payloadPreview.textContent = JSON.stringify(scenario.payload, null, 2);
+
+        const result = scenario.transport === "contentTextFallback"
+          ? { content: [{ type: "text", text: JSON.stringify(scenario.payload) }] }
+          : { structuredContent: scenario.payload };
+
+        window.__codexUsagePanel.render(result);
+        checkOverflow();
+      }
+
+      for (const scenario of SCENARIOS) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "preview-btn";
+        btn.dataset.scenario = scenario.id;
+        btn.textContent = scenario.label;
+        btn.addEventListener("click", () => selectScenario(scenario.id));
+        scenarioButtons.appendChild(btn);
+      }
+
+      widthButtons.addEventListener("click", event => {
+        const btn = event.target.closest("button[data-width]");
+        if (!btn) return;
+        const width = btn.dataset.width;
+        previewFrame.style.width = `${width}px`;
+        frameWidthLabel.textContent = `${width}px`;
+        for (const b of widthButtons.querySelectorAll("button")) {
+          b.classList.toggle("is-active", b === btn);
+        }
+        setTimeout(checkOverflow, 180);
+      });
+
+      themeButtons.addEventListener("click", event => {
+        const btn = event.target.closest("button[data-theme]");
+        if (!btn) return;
+        const theme = btn.dataset.theme;
+        window.__codexUsagePanel.applyHostContext({ theme });
+        for (const b of themeButtons.querySelectorAll("button")) {
+          b.classList.toggle("is-active", b === btn);
+        }
+      });
+
+      window.addEventListener("resize", checkOverflow);
+      selectScenario("normal");
+    })();
+  </script>
+</body>
+</html>
