@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>模型用量</title>
+  <style>/* panel.css */</style>
+</head>
+<body>
+  <main id="panel-root" class="usage-panel" aria-label="模型用量">
+    <section id="warnings" class="notice-banner notice-warning" aria-label="提示信息" hidden>
+      <span class="notice-icon" aria-hidden="true">!</span>
+      <ul id="warnings-list" class="warnings-list"></ul>
+    </section>
+
+    <div id="notice" class="notice-banner notice-info" role="status" hidden></div>
+
+    <section id="empty-state" class="empty-card" aria-live="polite">
+      <div class="empty-badge" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 19h16"></path>
+          <path d="M7 15v-4"></path>
+          <path d="M12 15V7"></path>
+          <path d="M17 15v-2"></path>
+        </svg>
+      </div>
+      <h2 id="empty-title" class="empty-title">正在读取用量</h2>
+      <p id="empty-desc" class="empty-desc">正在读取当前对话的本地用量统计…</p>
+    </section>
+
+    <div id="content" class="panel-sections" hidden>
+      <section class="card" aria-labelledby="turn-heading">
+        <div class="card-header">
+          <h2 id="turn-heading" class="card-title">本轮</h2>
+          <span id="turn-state" class="state-pill" hidden></span>
+        </div>
+
+        <div class="speed-grid">
+          <article class="kpi-box" aria-label="整轮平均速度">
+            <div class="kpi-label">整轮平均</div>
+            <div class="kpi-value-row">
+              <span id="turn-overall-tps" class="kpi-value">—</span>
+              <span id="turn-overall-unit" class="kpi-unit" hidden>tok/s</span>
+            </div>
+            <p id="turn-overall-reason" class="kpi-reason" hidden></p>
+            <p class="kpi-hint">总输出 ÷ 整轮总用时</p>
+          </article>
+
+          <article class="kpi-box" aria-label="活跃平均速度">
+            <div class="kpi-label">活跃平均</div>
+            <div class="kpi-value-row">
+              <span id="turn-active-tps" class="kpi-value">—</span>
+              <span id="turn-active-unit" class="kpi-unit" hidden>tok/s</span>
+            </div>
+            <p id="turn-active-reason" class="kpi-reason" hidden></p>
+            <p class="kpi-hint">扣除工具执行/压缩等待</p>
+          </article>
+        </div>
+
+        <div class="timing-block">
+          <div class="timing-grid">
+            <div class="timing-item">
+              <span class="timing-label">本轮总用时</span>
+              <span id="turn-duration" class="timing-value">—</span>
+            </div>
+            <div class="timing-item">
+              <span class="timing-label" title="从发出请求到看到第一个字的时间 (TTFT)">首字等待</span>
+              <span id="turn-ttft" class="timing-value">—</span>
+            </div>
+          </div>
+          <p id="turn-wait-note" class="sub-note timing-note" hidden></p>
+        </div>
+
+        <div class="cache-block">
+          <div class="rate-header">
+            <span class="metric-label">本轮缓存命中率</span>
+            <span id="turn-cache-rate" class="rate-value">—</span>
+          </div>
+          <div class="meter-track" aria-hidden="true">
+            <div id="turn-cache-bar" class="meter-fill"></div>
+          </div>
+          <p id="turn-cache-note" class="sub-note">复用已缓存上下文的比例</p>
+        </div>
+
+        <dl class="metrics-list">
+          <div class="metric-row">
+            <dt class="metric-term">
+              <span class="metric-label">本轮输入</span>
+              <span id="turn-cached-note" class="metric-sub" hidden></span>
+            </dt>
+            <dd id="turn-input" class="metric-value">—</dd>
+          </div>
+          <div class="metric-row">
+            <dt class="metric-term">
+              <span class="metric-label">本轮输出</span>
+            </dt>
+            <dd id="turn-output" class="metric-value">—</dd>
+          </div>
+          <div class="metric-row">
+            <dt class="metric-term">
+              <span class="metric-label">推理 token</span>
+              <span class="metric-sub">模型打草稿消耗</span>
+            </dt>
+            <dd id="turn-reasoning" class="metric-value">—</dd>
+          </div>
+          <div id="turn-cache-write-row" class="metric-row" hidden>
+            <dt class="metric-term">
+              <span class="metric-label">缓存写入</span>
+              <span class="metric-sub">本次新写入缓存</span>
+            </dt>
+            <dd id="turn-cache-write" class="metric-value">—</dd>
+          </div>
+        </dl>
+      </section>
+
+      <section class="card" aria-labelledby="session-heading">
+        <div class="card-header">
+          <h2 id="session-heading" class="card-title">会话累计</h2>
+          <span id="session-style-pill" class="state-pill state-pill-subtle" hidden></span>
+        </div>
+
+        <div class="total-block">
+          <div class="kpi-label">累计处理总量</div>
+          <div class="kpi-value-row">
+            <span id="session-total" class="total-value">—</span>
+            <span id="session-total-unit" class="kpi-unit" hidden>tok</span>
+          </div>
+          <p id="session-total-note" class="sub-note">含每步重复发送的上下文（非对话本身字数）</p>
+        </div>
+
+        <div class="cache-block">
+          <div class="rate-header">
+            <span class="metric-label">累计缓存命中率</span>
+            <span id="session-cache-rate" class="rate-value">—</span>
+          </div>
+          <div class="meter-track" aria-hidden="true">
+            <div id="session-cache-bar" class="meter-fill"></div>
+          </div>
+          <p id="session-cache-note" class="sub-note">历史上下文命中缓存的累计比例</p>
+        </div>
+
+        <dl class="metrics-list">
+          <div class="metric-row">
+            <dt class="metric-term">
+              <span class="metric-label">累计输入</span>
+              <span id="session-cached-note" class="metric-sub" hidden></span>
+            </dt>
+            <dd id="session-input" class="metric-value">—</dd>
+          </div>
+          <div class="metric-row">
+            <dt class="metric-term">
+              <span class="metric-label">累计输出</span>
+            </dt>
+            <dd id="session-output" class="metric-value">—</dd>
+          </div>
+          <div class="metric-row">
+            <dt class="metric-term">
+              <span class="metric-label">推理 token</span>
+              <span class="metric-sub">模型打草稿消耗</span>
+            </dt>
+            <dd id="session-reasoning" class="metric-value">—</dd>
+          </div>
+          <div id="session-cache-write-row" class="metric-row" hidden>
+            <dt class="metric-term">
+              <span class="metric-label">缓存写入</span>
+              <span class="metric-sub">累计新写入缓存</span>
+            </dt>
+            <dd id="session-cache-write" class="metric-value">—</dd>
+          </div>
+        </dl>
+      </section>
+    </div>
+
+    <footer class="panel-footer">
+      <div id="meta-tags" class="meta-tags">
+        <span id="model-tag" class="meta-pill" hidden></span>
+        <span id="provider-tag" class="meta-pill" hidden></span>
+      </div>
+      <span id="version-tag" class="version-text">v0.3.0</span>
+    </footer>
+  </main>
+  <script>/* panel.js */</script>
+</body>
+</html>
