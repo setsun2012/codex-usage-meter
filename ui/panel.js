@@ -230,9 +230,16 @@
     if (valueEl) valueEl.textContent = show ? formatInt(value) : "—";
   }
 
-  function renderCachedSubNote(noteId, cachedTokens) {
+  function renderCachedSubNote(noteId, cachedTokens, providerStyle) {
     const noteEl = el(noteId);
     if (!noteEl) return;
+    if (providerStyle === "anthropic_additive") {
+      noteEl.textContent = isFiniteNumber(cachedTokens) && cachedTokens > 0
+        ? `不含缓存 · 另计缓存读取 ${formatInt(cachedTokens)}`
+        : "不含缓存（独立计入缓存读取/写入）";
+      noteEl.hidden = false;
+      return;
+    }
     if (isFiniteNumber(cachedTokens) && cachedTokens > 0) {
       noteEl.textContent = `含缓存读取 ${formatInt(cachedTokens)}`;
       noteEl.hidden = false;
@@ -265,8 +272,9 @@
     }
   }
 
-  function renderTurn(turn) {
+  function renderTurn(turn, sessionProviderStyle) {
     const data = turn && typeof turn === "object" ? turn : {};
+    const providerStyle = data.providerStyle || sessionProviderStyle;
 
     const stateEl = el("turn-state");
     if (stateEl) {
@@ -330,16 +338,17 @@
     if (outputEl) outputEl.textContent = formatInt(data.outputTokens);
     if (reasoningEl) reasoningEl.textContent = formatInt(data.reasoningOutputTokens);
 
-    renderCachedSubNote("turn-cached-note", data.cachedInputTokens);
+    renderCachedSubNote("turn-cached-note", data.cachedInputTokens, providerStyle);
     renderCacheWriteRow("turn-cache-write-row", "turn-cache-write", data.cacheWriteInputTokens);
   }
 
   function renderSession(session) {
     const data = session && typeof session === "object" ? session : {};
+    const isAdditive = data.providerStyle === "anthropic_additive";
 
     const stylePill = el("session-style-pill");
     if (stylePill) {
-      if (data.providerStyle === "anthropic_exclusive") {
+      if (isAdditive) {
         stylePill.textContent = "含缓存写入口径";
         stylePill.hidden = false;
       } else {
@@ -351,7 +360,10 @@
     const computedTotal = isFiniteNumber(data.totalTokens)
       ? data.totalTokens
       : (isFiniteNumber(data.inputTokens) && isFiniteNumber(data.outputTokens)
-        ? data.inputTokens + data.outputTokens
+        ? data.inputTokens
+          + (isAdditive && isFiniteNumber(data.cachedInputTokens) ? data.cachedInputTokens : 0)
+          + (isAdditive && isFiniteNumber(data.cacheWriteInputTokens) ? data.cacheWriteInputTokens : 0)
+          + data.outputTokens
         : null);
 
     const totalEl = el("session-total");
@@ -380,7 +392,7 @@
     if (outputEl) outputEl.textContent = formatInt(data.outputTokens);
     if (reasoningEl) reasoningEl.textContent = formatInt(data.reasoningOutputTokens);
 
-    renderCachedSubNote("session-cached-note", data.cachedInputTokens);
+    renderCachedSubNote("session-cached-note", data.cachedInputTokens, data.providerStyle);
     renderCacheWriteRow("session-cache-write-row", "session-cache-write", data.cacheWriteInputTokens);
   }
 
@@ -414,7 +426,7 @@
     if (emptyCard) emptyCard.hidden = true;
     if (content) content.hidden = false;
 
-    renderTurn(payload.turn);
+    renderTurn(payload.turn, payload.session?.providerStyle ?? null);
     renderSession(payload.session);
   }
 
