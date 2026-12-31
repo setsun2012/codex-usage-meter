@@ -493,6 +493,214 @@ body {
   text-align: right;
 }
 
+/* Per-model breakdown */
+.models-card {
+  gap: 0;
+}
+
+.models-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  min-width: 0;
+}
+
+.models-summary::-webkit-details-marker {
+  display: none;
+}
+
+.models-summary::marker {
+  content: "";
+}
+
+.models-summary:focus-visible {
+  outline: 2px solid var(--panel-accent);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+.models-summary-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.models-chevron {
+  width: 6px;
+  height: 6px;
+  flex: 0 0 auto;
+  margin-left: 1px;
+  border-right: 1.6px solid var(--panel-text-secondary);
+  border-bottom: 1.6px solid var(--panel-text-secondary);
+  transform: rotate(-45deg);
+  transition: transform 160ms ease;
+}
+
+.models-card[open] .models-chevron {
+  transform: rotate(45deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .models-chevron {
+    transition: none;
+  }
+}
+
+.models-body {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--panel-divider);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.models-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.model-item {
+  padding: 9px 10px;
+  border-radius: 9px;
+  background: var(--panel-inset-bg);
+  border: 1px solid var(--panel-divider);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+
+.model-item-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.model-item-identity {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.model-item-name {
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--panel-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-current-badge {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--panel-accent);
+  background: var(--panel-info-bg);
+  border: 1px solid var(--panel-info-border);
+  white-space: nowrap;
+}
+
+.model-item-requests {
+  flex: 0 0 auto;
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--panel-text-secondary);
+  white-space: nowrap;
+}
+
+.model-item-provider {
+  margin-top: -4px;
+  font-size: 10.5px;
+  color: var(--panel-text-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+
+.model-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.model-stat-label {
+  font-size: 10.5px;
+  color: var(--panel-text-secondary);
+}
+
+.model-stat-value-row {
+  display: flex;
+  align-items: baseline;
+  gap: 3px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.model-stat-value {
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--panel-text);
+  overflow-wrap: anywhere;
+}
+
+.model-stat-unit {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--panel-text-secondary);
+  white-space: nowrap;
+}
+
+.model-meter-track {
+  height: 4px;
+  margin-top: 2px;
+}
+
+.model-metrics-list {
+  padding-top: 6px;
+  gap: 5px;
+}
+
+.model-metrics-list .metric-label {
+  font-size: 12px;
+}
+
+.model-metrics-list .metric-value {
+  font-size: 12.5px;
+}
+
+.models-footnote {
+  font-size: 10.5px;
+  color: var(--panel-text-tertiary);
+}
+
 /* Footer */
 .panel-footer {
   display: flex;
@@ -560,5 +768,22 @@ body {
 
   .metric-value {
     font-size: 12.5px;
+  }
+
+  .model-item {
+    padding: 8px;
+    gap: 6px;
+  }
+
+  .model-summary-grid {
+    gap: 6px;
+  }
+
+  .model-stat-value {
+    font-size: 12.5px;
+  }
+
+  .model-metrics-list .metric-value {
+    font-size: 12px;
   }
 }

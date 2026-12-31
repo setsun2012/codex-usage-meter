@@ -169,6 +169,20 @@
           </div>
         </dl>
       </section>
+
+      <details id="models-section" class="card models-card" hidden>
+        <summary class="models-summary">
+          <span class="models-summary-title">
+            <span class="models-chevron" aria-hidden="true"></span>
+            <span class="card-title">按模型明细</span>
+          </span>
+          <span id="models-count" class="state-pill">0 个模型</span>
+        </summary>
+        <div class="models-body">
+          <div id="models-list" class="models-list"></div>
+          <p class="sub-note models-footnote">同一轮内若切换模型，输出速度仍按整轮计算</p>
+        </div>
+      </details>
     </div>
 
     <footer class="panel-footer">
@@ -176,7 +190,7 @@
         <span id="model-tag" class="meta-pill" hidden></span>
         <span id="provider-tag" class="meta-pill" hidden></span>
       </div>
-      <span id="version-tag" class="version-text">v0.3.0</span>
+      <span id="version-tag" class="version-text">v0.4.0</span>
     </footer>
   </main>
   <script>/* panel.js */</script>
